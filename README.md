@@ -102,7 +102,7 @@ Download the archive for your platform from the
 against `checksums.txt` and put the binary into your `PATH`:
 
 ```sh
-VERSION=0.1.0   # see the releases page
+VERSION=0.2.0   # see the releases page
 OS=linux        # or darwin
 ARCH=amd64      # or arm64
 curl -fsSLO "https://github.com/itdrills/kubedrill/releases/download/v${VERSION}/kubedrill_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -328,7 +328,8 @@ The cluster was restored to the state before the challenge.
 
 Verified with the real kubectl v1.37 by the end-to-end tests (`make e2e`) and by
 the command list in [docs/kubectl-coverage.md](docs/kubectl-coverage.md). The same
-simulator also runs [in the browser](docs/browser.md), together with kubectl.
+simulator also runs [in the browser](docs/browser.md), together with kubectl; each
+release contains the module as `kubedrill_<version>_web.tar.gz`.
 
 | Area | Supported |
 |---|---|
@@ -417,14 +418,12 @@ Details: [docs/architecture.md](docs/architecture.md).
 
 ## Roadmap
 
-1. More resources: StatefulSet, DaemonSet, Job, CronJob, PVC/PV, ServiceAccount
-   tokens, Role/RoleBinding (with `auth can-i`), NetworkPolicy, HPA, PDB.
-2. More challenges: RBAC, PVC binding, DNS, NetworkPolicy, Node NotReady,
+1. More challenges: RBAC, PVC binding, DNS, NetworkPolicy, Node NotReady,
    OOMKilled, liveness-probe restarts, composite failures.
-3. Aggregated discovery (v2), real server-side apply with managed fields.
-4. Optional simulated HTTP demo endpoint for Services (explicitly opt-in).
-5. Scenario packs from URLs with progress export (no login required).
-6. Signed and notarized macOS binaries (Developer ID).
+2. Aggregated discovery (v2), real server-side apply with managed fields.
+3. Optional simulated HTTP demo endpoint for Services (explicitly opt-in).
+4. Scenario packs from URLs with progress export (no login required).
+5. Signed and notarized macOS binaries (Developer ID).
 
 ## Uninstall
 
@@ -445,11 +444,12 @@ make help         # all targets
 make test         # unit + API tests (race detector)
 make e2e          # real kubectl against a real kubedrill process
 make lint         # gofmt, go vet, golangci-lint/staticcheck if installed
+make test-wasm    # builds the browser module and tests it under Node
 make snapshot     # full GoReleaser dry run: archives, .deb, .rpm, Homebrew cask in dist/
 make smoke-test   # isolated smoke test (never touches ~/.kube/config)
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and, for maintainers,
+Changes per version: [CHANGELOG.md](CHANGELOG.md). See [CONTRIBUTING.md](CONTRIBUTING.md) and, for maintainers,
 [docs/releasing.md](docs/releasing.md). Security issues: [SECURITY.md](SECURITY.md).
 
 ## License
