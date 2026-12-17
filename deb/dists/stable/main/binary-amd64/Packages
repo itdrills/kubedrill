@@ -17,3 +17,22 @@ Description: Local Kubernetes simulator: practice kubectl without a cluster.
  Use the real kubectl against a simulated cluster (no containers, no VMs)
  and train troubleshooting with built-in challenges, hints and checks.
 
+Package: kubedrill
+Architecture: amd64
+Version: 0.2.0
+Priority: optional
+Section: devel
+Maintainer: ITDrills maintainers (https://github.com/itdrills/kubedrill/issues)
+Installed-Size: 31470
+Suggests: kubectl
+Filename: pool/main/kubedrill_0.2.0_amd64.deb
+Size: 11327124
+MD5sum: 024e54e1011e55c909e4a61729ba53e3
+SHA1: ac99fc30268bdb49e1887c95bfdfa0a855c3f29c
+SHA256: fd52fb64c175ec7c1cdad35316a8463aa6f6ce4cba1aa5bfc7eab4f87efd8ae2
+SHA512: 0b86bbef8312236e7eca456eab9f528db06f93a4bf0757f5599b4602dc011e2eadc1825a1b3907e972498281d11fa03c85d07ccc449240e52ab7640a1017d943
+Homepage: https://github.com/itdrills/kubedrill
+Description: Local Kubernetes simulator: practice kubectl without a cluster.
+ Use the real kubectl against a simulated cluster (no containers, no VMs)
+ and train troubleshooting with built-in challenges, hints and checks.
+
