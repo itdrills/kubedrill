@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
 )
 
@@ -218,5 +219,48 @@ func TestSnapshotRestore(t *testing.T) {
 	}
 	if len(pods(c, "default", "tmp-")) != 0 {
 		t.Fatal("restore did not remove pods")
+	}
+}
+
+// States saved by v0.1.0 lack pod defaults added since then. Scaling such a
+// Deployment must not roll it out again.
+func TestNoRolloutForOlderState(t *testing.T) {
+	c, clk := newTestCluster(t)
+	if _, err := c.Create(res("deployments"), deployment("web", "nginx", 2), false); err != nil {
+		t.Fatal(err)
+	}
+	advance(c, clk, 10*time.Second)
+	strip := func(s *corev1.PodSpec) { s.EnableServiceLinks, s.DeprecatedServiceAccount = nil, "" }
+	d := getDeploy(t, c, "web")
+	strip(&d.Spec.Template.Spec)
+	rs := c.ownedReplicaSets(d)[0]
+	strip(&rs.Spec.Template.Spec)
+	rs.Labels[hashLabel] = podTemplateHash(&d.Spec.Template)
+	for gvr, o := range map[schema.GroupVersionResource]runtime.Object{gvrDeployments: d, gvrReplicaSets: rs} {
+		if _, err := c.Store.Update(gvr, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d = getDeploy(t, c, "web")
+	d.Spec.Replicas = ptr.To[int32](3)
+	if _, err := c.Update(res("deployments"), d, "", false); err != nil {
+		t.Fatal(err)
+	}
+	advance(c, clk, 10*time.Second)
+	if list := c.ownedReplicaSets(d); len(list) != 1 || *list[0].Spec.Replicas != 3 {
+		t.Fatalf("want the old replica set with 3 replicas, got %d replica sets", len(list))
+	}
+	d = getDeploy(t, c, "web")
+	if d.Status.UpdatedReplicas != 3 {
+		t.Fatalf("status does not know the replica set: %+v", d.Status)
+	}
+
+	d.Spec.Template.Spec.Containers[0].Image = "nginx:1.28"
+	if _, err := c.Update(res("deployments"), d, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(c.ownedReplicaSets(d)); n != 2 {
+		t.Fatalf("a new image needs a new replica set, got %d", n)
 	}
 }

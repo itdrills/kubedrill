@@ -103,6 +103,35 @@ func podTemplateHash(t *corev1.PodTemplateSpec) string {
 	return templateHash(b)
 }
 
+// newReplicaSet returns the ReplicaSet of d's current template, nil if there is
+// none, and the hash for a new one. If no hash label matches, the templates are
+// compared: states saved by an older version lack defaults added since then.
+func newReplicaSet(d *appsv1.Deployment, rsList []*appsv1.ReplicaSet) (*appsv1.ReplicaSet, string) {
+	hash := podTemplateHash(&d.Spec.Template)
+	var found *appsv1.ReplicaSet
+	for _, rs := range rsList {
+		if rs.Labels[hashLabel] == hash {
+			found = rs
+		}
+	}
+	if found != nil {
+		return found, hash
+	}
+	want := defaultedTemplateHash(&d.Spec.Template)
+	for _, rs := range rsList {
+		if defaultedTemplateHash(&rs.Spec.Template) == want {
+			found = rs
+		}
+	}
+	return found, hash
+}
+
+func defaultedTemplateHash(t *corev1.PodTemplateSpec) string {
+	cp := t.DeepCopy()
+	defaultPodSpec(&cp.Spec)
+	return podTemplateHash(cp)
+}
+
 func revisionOf(m metav1.Object) int64 {
 	v, _ := strconv.ParseInt(m.GetAnnotations()[revisionAnnotation], 10, 64)
 	return v
@@ -162,17 +191,14 @@ func (c *Cluster) syncDeployments() {
 
 func (c *Cluster) syncDeployment(d *appsv1.Deployment) {
 	rsList := c.ownedReplicaSets(d)
-	hash := podTemplateHash(&d.Spec.Template)
-	var newRS *appsv1.ReplicaSet
+	newRS, hash := newReplicaSet(d, rsList)
 	var olds []*appsv1.ReplicaSet
 	var maxRev int64
 	for _, rs := range rsList {
 		if r := revisionOf(rs); r > maxRev {
 			maxRev = r
 		}
-		if rs.Labels[hashLabel] == hash {
-			newRS = rs
-		} else {
+		if rs != newRS {
 			olds = append(olds, rs)
 		}
 	}
@@ -358,16 +384,14 @@ func (c *Cluster) syncDeploymentStatus() {
 	now := c.now()
 	for _, d := range listTyped[*appsv1.Deployment](c, gvrDeployments, "") {
 		rsList := c.ownedReplicaSets(d)
-		hash := podTemplateHash(&d.Spec.Template)
+		newRS, _ := newReplicaSet(d, rsList)
 		var st appsv1.DeploymentStatus
 		st.ObservedGeneration = d.Generation
-		var newRS *appsv1.ReplicaSet
 		for _, rs := range rsList {
 			st.Replicas += rs.Status.Replicas
 			st.ReadyReplicas += rs.Status.ReadyReplicas
 			st.AvailableReplicas += rs.Status.AvailableReplicas
-			if rs.Labels[hashLabel] == hash {
-				newRS = rs
+			if rs == newRS {
 				st.UpdatedReplicas = rs.Status.Replicas
 			}
 		}
