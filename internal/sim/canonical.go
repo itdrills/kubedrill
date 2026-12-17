@@ -44,6 +44,7 @@ func (c *Cluster) Canonical(all bool) Canonical {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := Canonical{Objects: map[string]map[string]any{}, Removed: []string{}}
+	same := map[string][]map[string]any{}
 	for _, r := range c.Resources() {
 		if r.Virtual || r.Storage != nil || derivedKinds[r.Kind] && r.CRD == nil {
 			continue
@@ -57,10 +58,18 @@ func (c *Cluster) Canonical(all bool) Canonical {
 				continue
 			}
 			key := objectKey(r, m.GetNamespace(), can["metadata"].(map[string]any)["name"].(string))
-			for base, n := key, 2; out.Objects[key] != nil; n++ {
-				key = fmt.Sprintf("%s#%d", base, n)
+			same[key] = append(same[key], can)
+		}
+	}
+	// Objects with the same canonical name are numbered by their content.
+	for key, list := range same {
+		slices.SortFunc(list, func(a, b map[string]any) int { return strings.Compare(canonicalHash(a), canonicalHash(b)) })
+		for i, o := range list {
+			k := key
+			if i > 0 {
+				k = fmt.Sprintf("%s#%d", key, i+1)
 			}
-			out.Objects[key] = can
+			out.Objects[k] = o
 		}
 	}
 	for k := range c.st.Removed {
@@ -95,6 +104,8 @@ func (c *Cluster) markDerived(r *registry.Resource, o runtime.Object) {
 	if c.st.Derived == nil {
 		c.st.Derived = map[string]derived{}
 	}
+	// The name of a derived object is canonical, so the record comes first.
+	c.st.Derived[string(m.GetUID())] = derived{}
 	key := objectKey(r, m.GetNamespace(), m.GetName())
 	c.st.Derived[string(m.GetUID())] = derived{Hash: canonicalHash(c.canonical(r, o)), Controlled: metav1.GetControllerOf(m) != nil}
 	delete(c.st.Removed, key)
@@ -103,13 +114,16 @@ func (c *Cluster) markDerived(r *registry.Resource, o runtime.Object) {
 // baseline declares the current state to be the installation.
 func (c *Cluster) baseline() {
 	c.st.Derived, c.st.Removed = map[string]derived{}, nil
-	for _, r := range c.Resources() {
-		if r.Virtual || r.Storage != nil {
-			continue
-		}
-		objs, _ := c.Store.List(r.GVR, "")
-		for _, o := range objs {
-			c.markDerived(r, o)
+	// The hashes depend on the names of the owners: first mark all, then hash.
+	for range 2 {
+		for _, r := range c.Resources() {
+			if r.Virtual || r.Storage != nil {
+				continue
+			}
+			objs, _ := c.Store.List(r.GVR, "")
+			for _, o := range objs {
+				c.markDerived(r, o)
+			}
 		}
 	}
 }
@@ -226,6 +240,15 @@ func (c *Cluster) canonical(r *registry.Resource, o runtime.Object) map[string]a
 		dropHash([]string{"metadata", "labels"}, []string{"spec", "selector", "matchLabels"}, []string{"spec", "template", "metadata", "labels"})
 		if ctl != nil {
 			delete(spec, "replicas")
+			// The controller copies the annotations of the deployment.
+			if d, err := c.Store.Get(gvrDeployments, m.GetNamespace(), ctl.Name); err == nil {
+				dm, _ := meta.Accessor(d)
+				for k, v := range dm.GetAnnotations() {
+					if ann[k] == v {
+						delete(ann, k)
+					}
+				}
+			}
 		} else {
 			replicas()
 		}
@@ -269,6 +292,11 @@ func (c *Cluster) canonical(r *registry.Resource, o runtime.Object) map[string]a
 	case "ClusterRole":
 		if u["aggregationRule"] != nil {
 			delete(u, "rules")
+		}
+	case "Node":
+		taints, _ := spec["taints"].([]any)
+		for _, t := range taints {
+			delete(t.(map[string]any), "timeAdded")
 		}
 	case "Namespace":
 		delete(u, "spec")
