@@ -1,0 +1,29 @@
+package term
+
+import (
+	"errors"
+	"io"
+	"os"
+)
+
+// ErrInvalidState is returned if the state of the terminal is invalid.
+var ErrInvalidState = errors.New("Invalid terminal state")
+
+// Termios is unused in the browser.
+type Termios struct{}
+
+type terminalState struct{ termios Termios }
+
+var errBrowser = errors.New("no terminal in the browser")
+
+func stdStreams() (io.ReadCloser, io.Writer, io.Writer) { return os.Stdin, os.Stdout, os.Stderr }
+func getFdInfo(any) (uintptr, bool)                      { return 0, false }
+func getWinsize(uintptr) (*Winsize, error)               { return nil, errBrowser }
+func setWinsize(uintptr, *Winsize) error                 { return errBrowser }
+func isTerminal(uintptr) bool                            { return false }
+func restoreTerminal(uintptr, *State) error              { return nil }
+func saveState(uintptr) (*State, error)                  { return nil, errBrowser }
+func disableEcho(uintptr, *State) error                  { return errBrowser }
+func setRawTerminal(uintptr) (*State, error)             { return nil, errBrowser }
+func setRawTerminalOutput(uintptr) (*State, error)       { return nil, nil }
+func makeRaw(uintptr) (*State, error)                    { return nil, errBrowser }

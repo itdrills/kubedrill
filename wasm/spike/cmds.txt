@@ -1,0 +1,16 @@
+kubectl get nodes
+kubectl create deployment web --image=nginx:1.29 --replicas=2
+kubectl get deploy,rs,po -o wide
+kubectl describe deployment web
+kubectl get pods --field-selector=status.phase!=Running -A
+kubectl api-resources
+kubectl explain deployment.spec.strategy
+kubectl auth can-i list pods
+kubectl create role r --verb=get --resource=pods
+kubectl create job j --image=busybox -- echo hi
+kubectl top pods
+kubectl exec deploy/web -- env
+kubectl run x --image=nginx --dry-run=client -o yaml
+kubectl expose deploy web --port=80
+kubectl get events
+kubectl foo
