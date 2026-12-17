@@ -241,7 +241,7 @@ func stripPlaceholders(s string) string {
 
 func kindResource(kind string) (*registry.Resource, bool) {
 	for _, r := range registry.All() {
-		if strings.EqualFold(r.Kind, kind) {
+		if strings.EqualFold(r.Kind, kind) && !r.Virtual && r.Storage == nil {
 			return r, true
 		}
 	}

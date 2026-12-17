@@ -4,7 +4,8 @@ A release is triggered by pushing a tag `vX.Y.Z`. The workflow
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) then
 
 1. runs GoReleaser: tests, binaries for macOS/Linux (amd64, arm64), tarballs,
-   `checksums.txt`, `.deb` and signed `.rpm` packages, the GitHub release and the
+   `checksums.txt`, `.deb` and signed `.rpm` packages, the browser module
+   (`kubedrill_X.Y.Z_web.tar.gz`), the GitHub release and the
    Homebrew cask in [`itdrills/homebrew-tap`](https://github.com/itdrills/homebrew-tap),
 2. builds signed apt and dnf repositories from the packages
    ([`scripts/publish-repos.sh`](../scripts/publish-repos.sh)) and pushes them to
@@ -69,10 +70,13 @@ permissions they need (`contents: write` for releases and `gh-pages`).
 
 ## Cutting a release
 
+Add the version to [CHANGELOG.md](../CHANGELOG.md), update `VERSION` in the Makefile
+and in the README, then:
+
 ```sh
-make test e2e lint snapshot          # local dry run, nothing is published
-git tag -a v0.1.0 -m "v0.1.0"
-git push origin v0.1.0
+make test e2e lint test-wasm snapshot   # local dry run, nothing is published
+git tag -a vX.Y.Z -m "vX.Y.Z"
+git push origin vX.Y.Z
 ```
 
 After the **first** release the `gh-pages` branch exists. Enable GitHub Pages

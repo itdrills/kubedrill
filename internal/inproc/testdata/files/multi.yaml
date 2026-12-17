@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: app}
+data:
+  app.conf: |
+    mode=prod
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: manual-pv}
+spec:
+  capacity: {storage: 1Gi}
+  accessModes: [ReadWriteOnce]
+  storageClassName: manual
+  hostPath: {path: /srv/data}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: manual
+  resources: {requests: {storage: 500Mi}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: sidecar, labels: {app: sidecar}}
+spec:
+  initContainers:
+  - {name: init, image: "busybox:1.36", command: [sh, -c, "echo ready > /logs/out.log"], volumeMounts: [{name: logs, mountPath: /logs}]}
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: [sh, -c, "while true; do echo tick >> /logs/out.log; sleep 1; done"]
+    volumeMounts:
+    - {name: logs, mountPath: /logs}
+    - {name: config, mountPath: /config}
+    - {name: data, mountPath: /data}
+  - name: tail
+    image: busybox:1.36
+    command: [sh, -c, "tail -n+1 -F /logs/out.log"]
+    volumeMounts: [{name: logs, mountPath: /logs}]
+  volumes:
+  - {name: logs, emptyDir: {}}
+  - {name: config, configMap: {name: app}}
+  - {name: data, persistentVolumeClaim: {claimName: data}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: crash}
+spec:
+  containers: [{name: c, image: "busybox:1.36", command: [sh, -c, "echo cannot start; exit 1"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: oom}
+spec:
+  containers: [{name: c, image: polinux/stress, command: [stress], args: [--vm, "1", --vm-bytes, 150M, --vm-hang, "1"], resources: {limits: {memory: 100Mi}}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: greedy}
+spec:
+  containers: [{name: c, image: "nginx:1.27", resources: {requests: {cpu: "100"}}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: nomap}
+spec:
+  containers: [{name: c, image: "nginx:1.27", envFrom: [{configMapRef: {name: missing}}]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: unready, labels: {app: unready}}
+spec:
+  containers: [{name: c, image: "nginx:1.27", readinessProbe: {httpGet: {path: /, port: 81}, periodSeconds: 2}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: unready}
+spec: {selector: {app: unready}, ports: [{port: 80}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: blocked, labels: {app: blocked}}
+spec:
+  containers: [{name: c, image: "nginx:1.27"}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: blocked}
+spec: {selector: {app: blocked}, ports: [{port: 80}]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: deny-all}
+spec: {podSelector: {matchLabels: {app: blocked}}, policyTypes: [Ingress]}

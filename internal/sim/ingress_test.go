@@ -103,7 +103,9 @@ func TestIngressLifecycle(t *testing.T) {
 	for _, rt := range c.st.Pods {
 		for _, ct := range rt.Containers {
 			if ct.Name == "controller" {
-				logs = strings.Join(ct.Logs, "\n")
+				for _, l := range ct.Lines {
+					logs += l.Text + "\n"
+				}
 			}
 		}
 	}

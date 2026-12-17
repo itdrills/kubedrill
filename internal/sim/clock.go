@@ -57,6 +57,41 @@ func (c *FakeClock) Advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
+// shiftClock is a clock that can be moved.
+type shiftClock struct {
+	Clock
+	mu     sync.Mutex
+	offset time.Duration
+}
+
+// Now returns the time of the wrapped clock plus the offset.
+func (c *shiftClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Clock.Now().Add(c.offset)
+}
+
+func (c *shiftClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.offset += d
+}
+
+// Advance lets simulated time pass at once; the controllers and containers
+// work as if the time had really passed.
+func (c *Cluster) Advance(d time.Duration) {
+	step := max(time.Second, (d / 300).Truncate(time.Second))
+	for d > 0 {
+		step = min(step, d)
+		c.shift.advance(step)
+		c.Tick()
+		d -= step
+	}
+}
+
+// SetTime moves the clock, for example back to the time of a snapshot.
+func (c *Cluster) SetTime(t time.Time) { c.shift.advance(t.Sub(c.Clock.Now())) }
+
 // alphanums matches k8s.io/apimachinery/pkg/util/rand: no vowels, no
 // confusable characters.
 const alphanums = "bcdfghjklmnpqrstvwxz2456789"

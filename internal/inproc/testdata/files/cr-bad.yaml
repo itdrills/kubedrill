@@ -1,0 +1,4 @@
+apiVersion: ops.example.com/v1
+kind: Backup
+metadata: {name: bad}
+spec: {keep: 0}

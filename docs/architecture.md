@@ -9,7 +9,10 @@ internal/brand         all product names (rename here)
 internal/cli           Cobra commands; admin API client; kubectl wrapper
 internal/daemon        home dir, TLS (local CA), background process, runtime loop,
                        persistence, admin HTTP API (/kubedrill/v1/...)
-internal/api           Kubernetes-compatible HTTP API
+internal/api           Kubernetes-compatible HTTP API (authentication, RBAC, exec)
+internal/inproc        the real kubectl in this process, without network
+cmd/kubedrill-wasm     simulator + kubectl for the browser, see browser.md
+web                    its JavaScript interface
 internal/sim           simulated cluster: admission + controllers + image catalog
 internal/store         in-memory typed object store, resourceVersions, watch, snapshots
 internal/registry      served resources (GVR, kind, scope, short names, categories)
@@ -42,8 +45,10 @@ test/e2e               real kubectl against a real kubedrill process (build tag 
      for `kubectl get -w`, and `sendInitialEvents` bookmarks for watch-list clients.
    - **Tables**: server-side printing (`as=Table`) with the same columns as the
      upstream printers (pods STATUS logic mirrors kubectl's).
-   - Subresources: `pods/log`, `deployments|replicasets/scale`, `*/status`;
-     `exec/attach/portforward` return a clear error.
+   - Subresources: `pods/log`, `*/scale`, `*/status`, `pods/eviction`,
+     `serviceaccounts/token`, CSR `approval`; `exec` and `attach` over WebSocket
+     (kubectl 1.31 or newer); `portforward` returns a clear error.
+   - Access reviews, `metrics.k8s.io` and custom resources of CRDs.
 3. Writes go through `sim.Cluster`, which holds a single lock, runs **admission**
    (defaulting + validation with API-server-style error messages) and stores the
    object, then runs the controllers until the state is stable.
@@ -80,6 +85,20 @@ operations produces the same names (tests rely on this). The clock is an
 interface: `RealClock` (with `--time-scale`) in the server, `FakeClock` in tests.
 Simulation-internal state (container runtimes, IP allocation, counters) lives in
 `sim.State` and is persisted together with the objects.
+
+Further controllers: statefulset, daemonset, job, cronjob, persistent volume
+binding and provisioning, horizontal pod autoscaler, disruption budgets, resource
+quota usage, aggregated cluster roles, static control plane pods.
+
+`exec.go`, `shell.go`, `commands.go`, `files.go` and `network.go` simulate the inside
+of a container: a small shell, common tools, a file system built from the image
+profile and the volumes, and a network that follows Services, DNS, readiness and
+NetworkPolicies. The main process of a container is evaluated by the same shell
+when it starts (`planRun`), which yields its exit code, logs and file changes.
+
+`seed.go` builds a starting state from manifests: objects are created in the past on
+a virtual clock, so that pods, events and replica sets have a history.
+`canonical.go` reduces a cluster to what two correct solutions have in common.
 
 ## Scenario engine
 

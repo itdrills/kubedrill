@@ -102,7 +102,7 @@ Download the archive for your platform from the
 against `checksums.txt` and put the binary into your `PATH`:
 
 ```sh
-VERSION=0.1.0   # see the releases page
+VERSION=0.2.0   # see the releases page
 OS=linux        # or darwin
 ARCH=amd64      # or arm64
 curl -fsSLO "https://github.com/itdrills/kubedrill/releases/download/v${VERSION}/kubedrill_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -185,8 +185,8 @@ kubectl logs -n ingress-nginx deploy/ingress-nginx-controller
 `explain`, `get -w` and `--dry-run=server` work as on a real cluster, including
 server-side validation of unknown fields.
 
-What does not work: `exec`, `port-forward`, `cp`, `top` – nothing runs, so they
-return a clear error. See [Supported subset](#supported-subset).
+`exec`, `attach`, `cp` and `top` work in a small simulated container; only
+`port-forward` does not. See [Supported subset](#supported-subset).
 
 ## Challenges
 
@@ -326,20 +326,25 @@ The cluster was restored to the state before the challenge.
 
 ## Supported subset
 
-Verified with the real kubectl v1.37 by the end-to-end tests (`make e2e`) and
-manual runs:
+Verified with the real kubectl v1.37 by the end-to-end tests (`make e2e`) and by
+the command list in [docs/kubectl-coverage.md](docs/kubectl-coverage.md). The same
+simulator also runs [in the browser](docs/browser.md), together with kubectl; each
+release contains the module as `kubedrill_<version>_web.tar.gz`.
 
 | Area | Supported |
 |---|---|
 | Discovery | legacy discovery (`/api`, `/apis`, group versions), `kubectl api-resources`, `kubectl version` |
 | OpenAPI | upstream OpenAPI v3 documents embedded → `kubectl explain`, server-side field validation (`--validate=strict` errors on unknown fields) |
-| Resources | Namespace, Node, Pod, Deployment, ReplicaSet, Service, Endpoints, EndpointSlice, ConfigMap, Secret, ServiceAccount, Event, Ingress, IngressClass |
+| Resources | Namespace, Node, Pod, Service, Endpoints, EndpointSlice, ConfigMap, Secret, ServiceAccount, Event, Deployment, ReplicaSet, ReplicationController, StatefulSet, DaemonSet, Job, CronJob, PersistentVolume, PersistentVolumeClaim, StorageClass, Role, RoleBinding, ClusterRole, ClusterRoleBinding, NetworkPolicy, Ingress, IngressClass, HorizontalPodAutoscaler, PodDisruptionBudget, ResourceQuota, LimitRange, PriorityClass, RuntimeClass, Lease, CertificateSigningRequest, CustomResourceDefinition and custom resources; webhook configurations and ValidatingAdmissionPolicies are only stored |
 | Ingress | `create ingress`, `get/describe ingress` (backends with endpoints), default IngressClass `nginx`, simulated ingress-nginx controller in namespace `ingress-nginx` (publishes the ADDRESS, warns about missing Services/ports/endpoints in events and controller logs), validation like the API server |
 | Reads | `get` (tables, `-o wide/yaml/json/name/jsonpath`, `-A`, `-n`, `-l`, `--field-selector`, `--show-labels`), `get -w` (watch), `describe`, `logs` (synthetic, `--previous`, `--tail`, `-c`), `get events` |
 | Writes | `create` (incl. `create deployment/configmap/secret/namespace/service`), `apply -f` (client-side), `apply --server-side` (simplified, no field ownership), `delete` (cascading), `edit`, `patch` (strategic/merge/json), `label`, `annotate`, `set image/env/resources`, `scale`, `expose` |
 | Rollouts | `rollout status`, `rollout history`, `rollout undo`, rolling update with maxSurge/maxUnavailable, Recreate |
 | API semantics | resourceVersions + optimistic concurrency (409), watch with replay buffer (410 Gone when too old), `dryRun=All`, generation/observedGeneration, Table output, protobuf and JSON request bodies |
-| Not available | `exec`, `attach`, `port-forward`, `cp`, `top`, `auth can-i`, CRDs, RBAC enforcement – they return a clear "not available in the simulator" error or "the server doesn't have a resource type" |
+| Access | RBAC is enforced for every user except the admin; `auth can-i` (with `--as`, `--as-group`, `--list`), `auth whoami`, `create token`, client certificates through `certificate approve` |
+| Containers | `exec`, `attach`, `cp`, `debug`, `run -it` with a small shell and common tools (`env`, `cat`, `ls`, `id`, `wget`, `curl`, `nslookup`, `nc`, …) against simulated Services, DNS and NetworkPolicies |
+| Nodes | `drain`, `cordon`, `taint`, `top nodes`, `top pods` |
+| Not available | `port-forward` (clear message), admission webhooks and CEL rules, `pods/resize`, resources not listed above |
 
 ## Limits of the simulation
 
@@ -348,20 +353,20 @@ manual runs:
   small built-in catalog (`nginx`, `httpd`, `redis`, `postgres`, `mysql`,
   `busybox`, `alpine`, `ubuntu`, `debian`, `python`, `kubedrill/demo-api`, …).
   Other images behave like a generic web server. Logs are synthetic.
-- **Ingress routes no traffic.** The simulated controller only publishes the
-  address and reports broken backends; there is no HTTP endpoint to `curl`.
-- **Networking is simulated**: Cluster IPs and pod IPs are not routable, Services
-  have endpoints but no traffic flows, there is no DNS and no port-forward.
+- **Networking is simulated**: Cluster IPs, pod IPs, DNS, Ingress and
+  NetworkPolicies work between simulated containers (`kubectl exec … -- wget`),
+  but not from your machine. There is no Internet access and no port-forward.
   LoadBalancer services stay `<pending>`. No port other than the API port is bound.
-- **Simplified controllers**: deployment rolling updates, ReplicaSets, scheduling
-  (taints/tolerations, nodeSelector, requests vs. allocatable), probes, restarts
-  and back-off are modelled; affinity, topology spread, preemption, PDBs,
-  terminating grace periods, finalizers and init containers are not (yet).
+- **Simplified controllers**: no preemption, the HorizontalPodAutoscaler
+  knows resource metrics only, pods are deleted at once instead of after their grace period, `pods/resize` is missing.
+- **`exec` is a simulated shell**, not a container runtime: it knows a small set
+  of commands, and `sleep` returns at once.
 - **Time** runs on a virtual clock (real time × `--time-scale`). Back-offs follow
   Kubernetes (10s, 20s, 40s … 5m).
 - **Server-side apply** is approximated (create or strategic merge; no managed
   fields/conflict detection). Client-side `kubectl apply` is fully supported.
-- No authentication/authorization model beyond the single local token.
+- The kubeconfig written by `kubedrill` has full access, even if RBAC bindings are
+  deleted; other users exist through impersonation, tokens and certificates.
 - State is kept in memory and persisted as JSON (`~/.kubedrill/state.json`).
 
 ## Image check
@@ -413,14 +418,12 @@ Details: [docs/architecture.md](docs/architecture.md).
 
 ## Roadmap
 
-1. More resources: StatefulSet, DaemonSet, Job, CronJob, PVC/PV, ServiceAccount
-   tokens, Role/RoleBinding (with `auth can-i`), NetworkPolicy, HPA, PDB.
-2. More challenges: RBAC, PVC binding, DNS, NetworkPolicy, Node NotReady,
+1. More challenges: RBAC, PVC binding, DNS, NetworkPolicy, Node NotReady,
    OOMKilled, liveness-probe restarts, composite failures.
-3. Aggregated discovery (v2), real server-side apply with managed fields.
-4. Optional simulated HTTP demo endpoint for Services (explicitly opt-in).
-5. Scenario packs from URLs with progress export (no login required).
-6. Signed and notarized macOS binaries (Developer ID).
+2. Aggregated discovery (v2), real server-side apply with managed fields.
+3. Optional simulated HTTP demo endpoint for Services (explicitly opt-in).
+4. Scenario packs from URLs with progress export (no login required).
+5. Signed and notarized macOS binaries (Developer ID).
 
 ## Uninstall
 
@@ -441,11 +444,12 @@ make help         # all targets
 make test         # unit + API tests (race detector)
 make e2e          # real kubectl against a real kubedrill process
 make lint         # gofmt, go vet, golangci-lint/staticcheck if installed
+make test-wasm    # builds the browser module and tests it under Node
 make snapshot     # full GoReleaser dry run: archives, .deb, .rpm, Homebrew cask in dist/
 make smoke-test   # isolated smoke test (never touches ~/.kube/config)
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and, for maintainers,
+Changes per version: [CHANGELOG.md](CHANGELOG.md). See [CONTRIBUTING.md](CONTRIBUTING.md) and, for maintainers,
 [docs/releasing.md](docs/releasing.md). Security issues: [SECURITY.md](SECURITY.md).
 
 ## License

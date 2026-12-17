@@ -6,13 +6,13 @@ package api
 
 import (
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,6 +36,8 @@ type Server struct {
 	Admin http.Handler
 	// Logf receives request logs; nil disables logging.
 	Logf func(format string, args ...any)
+
+	once sync.Once
 }
 
 // ServeHTTP implements http.Handler.
@@ -46,9 +48,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 		return
 	}
-	if !s.authorized(r) {
-		writeStatus(w, &apierrors.StatusError{ErrStatus: metav1.Status{Status: metav1.StatusFailure, Code: http.StatusUnauthorized,
-			Reason: metav1.StatusReasonUnauthorized, Message: "Unauthorized"}})
+	s.once.Do(func() { s.Cluster.SetAPI(s.call) })
+	user, err := s.authenticate(r)
+	if err == nil {
+		user, err = s.impersonate(r, user)
+	}
+	if err != nil {
+		writeStatus(w, err)
 		return
 	}
 	if s.Logf != nil {
@@ -56,6 +62,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 	p := r.URL.Path
+	if strings.HasPrefix(p, brand.AdminPathPrefix) && !superuser(user) {
+		writeStatus(w, forbidden(user, sim.Attributes{Verb: strings.ToLower(r.Method), Path: p}))
+		return
+	}
 	switch {
 	case strings.HasPrefix(p, brand.AdminPathPrefix+"/") || p == brand.AdminPathPrefix:
 		if s.Admin == nil {
@@ -63,45 +73,58 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.Admin.ServeHTTP(w, r)
+	case !isResourcePath(p):
+		if err := s.authorize(user, sim.Attributes{Verb: strings.ToLower(r.Method), Path: p}); err != nil {
+			writeStatus(w, err)
+			return
+		}
+		s.serveMeta(w, r)
+	case strings.HasPrefix(p, "/api/"):
+		s.serveResource(w, r, schema.GroupVersion{Version: "v1"}, strings.TrimPrefix(p, "/api/v1"), user)
+	default:
+		parts := strings.SplitN(strings.TrimPrefix(p, "/apis/"), "/", 3)
+		s.serveResource(w, r, schema.GroupVersion{Group: parts[0], Version: parts[1]}, "/"+parts[2], user)
+	}
+}
+
+// isResourcePath tells requests for objects from discovery and other
+// non-resource requests.
+func isResourcePath(p string) bool {
+	segs := strings.Split(strings.Trim(p, "/"), "/")
+	return segs[0] == "api" && len(segs) > 2 && segs[1] == "v1" || segs[0] == "apis" && len(segs) > 3
+}
+
+// serveMeta answers version, discovery and OpenAPI requests.
+func (s *Server) serveMeta(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	switch {
 	case p == "/version" || p == "/version/":
 		writeJSON(w, http.StatusOK, versionInfo())
 	case p == "/api" || p == "/api/":
 		s.serveAPIVersions(w, r)
 	case p == "/apis" || p == "/apis/":
-		writeJSON(w, http.StatusOK, apiGroupList())
+		writeJSON(w, http.StatusOK, s.apiGroupList())
 	case strings.HasPrefix(p, "/openapi/v3"):
-		serveOpenAPIV3(w, r)
-	case strings.HasPrefix(p, "/api/"):
-		s.serveResource(w, r, schema.GroupVersion{Version: "v1"}, strings.TrimPrefix(p, "/api/v1"), strings.HasPrefix(p, "/api/v1"))
+		s.serveOpenAPIV3(w, r)
+	case p == "/openapi/v2":
+		serveOpenAPIV2(w)
+	case p == "/api/v1" || p == "/api/v1/":
+		writeJSON(w, http.StatusOK, s.resourceList(schema.GroupVersion{Version: "v1"}))
 	case strings.HasPrefix(p, "/apis/"):
-		parts := strings.SplitN(strings.TrimPrefix(p, "/apis/"), "/", 3)
-		if len(parts) < 2 {
-			if len(parts) == 1 && parts[0] != "" {
-				s.serveGroup(w, parts[0])
-				return
-			}
-			writeStatus(w, apierrors.NewNotFound(schema.GroupResource{}, ""))
+		group, version, _ := strings.Cut(strings.Trim(strings.TrimPrefix(p, "/apis/"), "/"), "/")
+		if version == "" {
+			s.serveGroup(w, group)
 			return
 		}
-		rest := ""
-		if len(parts) == 3 {
-			rest = "/" + parts[2]
+		gv := schema.GroupVersion{Group: group, Version: version}
+		if len(registry.ForGroupVersion(s.Cluster.Resources(), gv)) == 0 {
+			writeStatus(w, notFoundPath())
+			return
 		}
-		s.serveResource(w, r, schema.GroupVersion{Group: parts[0], Version: parts[1]}, rest, true)
+		writeJSON(w, http.StatusOK, s.resourceList(gv))
 	default:
 		writeStatus(w, notFoundPath())
 	}
-}
-
-func (s *Server) authorized(r *http.Request) bool {
-	if s.Token == "" {
-		return true
-	}
-	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(h, "Bearer ")), []byte(s.Token)) == 1
 }
 
 func notFoundPath() error {
@@ -139,8 +162,12 @@ func writeStatus(w http.ResponseWriter, err error) {
 	writeJSON(w, code, st)
 }
 
-// encodeObject returns a JSON-ready copy of obj with apiVersion/kind set.
+// encodeObject returns a JSON-ready copy of a stored object in the requested
+// version with apiVersion/kind set.
 func encodeObject(res *registry.Resource, obj runtime.Object) runtime.Object {
+	if res.FromStorage != nil {
+		obj = res.FromStorage(obj)
+	}
 	o := obj.DeepCopyObject()
 	o.GetObjectKind().SetGroupVersionKind(res.GVK())
 	return o
@@ -164,40 +191,36 @@ func (s *Server) serveAPIVersions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func apiGroup(group string) *metav1.APIGroup {
-	for _, gv := range registry.GroupVersions() {
-		if gv.Group == group && group != "" {
-			v := metav1.GroupVersionForDiscovery{GroupVersion: gv.String(), Version: gv.Version}
-			return &metav1.APIGroup{Name: group, Versions: []metav1.GroupVersionForDiscovery{v}, PreferredVersion: v}
-		}
-	}
-	return nil
-}
-
-func apiGroupList() *metav1.APIGroupList {
+func (s *Server) apiGroupList() *metav1.APIGroupList {
 	l := &metav1.APIGroupList{TypeMeta: metav1.TypeMeta{Kind: "APIGroupList", APIVersion: "v1"}}
-	for _, gv := range registry.GroupVersions() {
+	for _, gv := range registry.GroupVersions(s.Cluster.Resources()) {
 		if gv.Group == "" {
 			continue
 		}
-		l.Groups = append(l.Groups, *apiGroup(gv.Group))
+		v := metav1.GroupVersionForDiscovery{GroupVersion: gv.String(), Version: gv.Version}
+		if n := len(l.Groups); n > 0 && l.Groups[n-1].Name == gv.Group {
+			l.Groups[n-1].Versions = append(l.Groups[n-1].Versions, v)
+			continue
+		}
+		l.Groups = append(l.Groups, metav1.APIGroup{Name: gv.Group, Versions: []metav1.GroupVersionForDiscovery{v}, PreferredVersion: v})
 	}
 	return l
 }
 
 func (s *Server) serveGroup(w http.ResponseWriter, group string) {
-	g := apiGroup(group)
-	if g == nil {
-		writeStatus(w, notFoundPath())
-		return
+	for _, g := range s.apiGroupList().Groups {
+		if g.Name == group {
+			g.TypeMeta = metav1.TypeMeta{Kind: "APIGroup", APIVersion: "v1"}
+			writeJSON(w, http.StatusOK, g)
+			return
+		}
 	}
-	g.TypeMeta = metav1.TypeMeta{Kind: "APIGroup", APIVersion: "v1"}
-	writeJSON(w, http.StatusOK, g)
+	writeStatus(w, notFoundPath())
 }
 
-func resourceList(gv schema.GroupVersion) *metav1.APIResourceList {
+func (s *Server) resourceList(gv schema.GroupVersion) *metav1.APIResourceList {
 	l := &metav1.APIResourceList{TypeMeta: metav1.TypeMeta{Kind: "APIResourceList", APIVersion: "v1"}, GroupVersion: gv.String()}
-	for _, r := range registry.ForGroupVersion(gv) {
+	for _, r := range registry.ForGroupVersion(s.Cluster.Resources(), gv) {
 		l.APIResources = append(l.APIResources, metav1.APIResource{
 			Name: r.GVR.Resource, SingularName: r.Singular, Namespaced: r.Namespaced, Kind: r.Kind,
 			Verbs: r.Verbs(), ShortNames: r.ShortNames, Categories: r.Categories,
@@ -209,12 +232,15 @@ func resourceList(gv schema.GroupVersion) *metav1.APIResourceList {
 			case "log":
 				ar.Verbs = []string{"get"}
 				ar.Kind = "Pod"
-			case "exec", "portforward":
-				ar.Kind = "PodExecOptions"
-				if sub == "portforward" {
-					ar.Kind = "PodPortForwardOptions"
-				}
+			case "exec", "portforward", "attach":
+				ar.Kind = map[string]string{"exec": "PodExecOptions", "portforward": "PodPortForwardOptions", "attach": "PodAttachOptions"}[sub]
 				ar.Verbs = []string{"create", "get"}
+			case "eviction":
+				ar.Group, ar.Version, ar.Kind, ar.Verbs = "policy", "v1", "Eviction", []string{"create"}
+			case "token":
+				ar.Group, ar.Version, ar.Kind, ar.Verbs = "authentication.k8s.io", "v1", "TokenRequest", []string{"create"}
+			case "finalize":
+				ar.Verbs = []string{"update"}
 			case "scale":
 				ar.Group, ar.Version, ar.Kind = "autoscaling", "v1", "Scale"
 			}
@@ -224,9 +250,13 @@ func resourceList(gv schema.GroupVersion) *metav1.APIResourceList {
 	return l
 }
 
-func unsupportedMediaType(ct string) error {
+func unsupportedMediaType(ct string, custom bool) error {
+	types := "application/json-patch+json, application/merge-patch+json, application/apply-patch+yaml"
+	if !custom {
+		types += ", application/strategic-merge-patch+json"
+	}
 	return &apierrors.StatusError{ErrStatus: metav1.Status{Status: metav1.StatusFailure, Code: http.StatusUnsupportedMediaType,
-		Reason: metav1.StatusReasonUnsupportedMediaType, Message: fmt.Sprintf("the body of the request was in an unknown format - accepted media types include: application/json-patch+json, application/merge-patch+json, application/apply-patch+yaml, application/strategic-merge-patch+json (got %q)", ct)}}
+		Reason: metav1.StatusReasonUnsupportedMediaType, Message: fmt.Sprintf("the body of the request was in an unknown format - accepted media types include: %s (got %q)", types, ct)}}
 }
 
 func storageHash(s string) string {

@@ -1,0 +1,187 @@
+diff --git a/pkg/cmd/events/event_printer.go b/pkg/cmd/events/event_printer.go
+index b47e940..538a990 100644
+--- a/pkg/cmd/events/event_printer.go
++++ b/pkg/cmd/events/event_printer.go
+@@ -20,13 +20,14 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"strings"
+-	"time"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/runtime"
+ 	"k8s.io/apimachinery/pkg/util/duration"
+ 	"k8s.io/cli-runtime/pkg/printers"
++
++	"k8s.io/kubectl/pkg/describe"
+ )
+ 
+ // EventPrinter stores required fields to be used for
+@@ -105,7 +106,7 @@ func translateMicroTimestampSince(timestamp metav1.MicroTime) string {
+ 		return "<unknown>"
+ 	}
+ 
+-	return duration.HumanDuration(time.Since(timestamp.Time))
++	return duration.HumanDuration(describe.Now().Sub(timestamp.Time))
+ }
+ 
+ // translateTimestampSince returns the elapsed time since timestamp in
+@@ -115,7 +116,7 @@ func translateTimestampSince(timestamp metav1.Time) string {
+ 		return "<unknown>"
+ 	}
+ 
+-	return duration.HumanDuration(time.Since(timestamp.Time))
++	return duration.HumanDuration(describe.Now().Sub(timestamp.Time))
+ }
+ 
+ func NewEventPrinter(noHeader, allNamespaces bool) *EventPrinter {
+diff --git a/pkg/describe/describe.go b/pkg/describe/describe.go
+index 761771d..d15b35b 100644
+--- a/pkg/describe/describe.go
++++ b/pkg/describe/describe.go
+@@ -5232,6 +5232,9 @@ func shorten(s string, maxLength int) string {
+ 	return s
+ }
+ 
++// Now is the time of the cluster; the simulated clock runs faster than the real one.
++var Now = time.Now
++
+ // translateMicroTimestampSince returns the elapsed time since timestamp in
+ // human-readable approximation.
+ func translateMicroTimestampSince(timestamp metav1.MicroTime) string {
+@@ -5239,7 +5242,7 @@ func translateMicroTimestampSince(timestamp metav1.MicroTime) string {
+ 		return "<unknown>"
+ 	}
+ 
+-	return duration.HumanDuration(time.Since(timestamp.Time))
++	return duration.HumanDuration(Now().Sub(timestamp.Time))
+ }
+ 
+ // translateTimestampSince returns the elapsed time since timestamp in
+@@ -5249,7 +5252,7 @@ func translateTimestampSince(timestamp metav1.Time) string {
+ 		return "<unknown>"
+ 	}
+ 
+-	return duration.HumanDuration(time.Since(timestamp.Time))
++	return duration.HumanDuration(Now().Sub(timestamp.Time))
+ }
+ 
+ // Pass ports=nil for all ports.
+diff --git a/pkg/cmd/plugin.go b/pkg/cmd/plugin.go
+index 360fd95..469574a 100644
+--- a/pkg/cmd/plugin.go
++++ b/pkg/cmd/plugin.go
+@@ -23,7 +23,6 @@ import (
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
+-	"syscall"
+ )
+ 
+ // PluginHandler is capable of parsing command line arguments
+@@ -84,7 +83,7 @@ func (h *DefaultPluginHandler) Execute(executablePath string, cmdArgs, environme
+ 
+ 	// invoke cmd binary relaying the environment and args given
+ 	// append executablePath to cmdArgs, as execve will make first argument the "binary name".
+-	return syscall.Exec(executablePath, append([]string{executablePath}, cmdArgs...), environment)
++	return fmt.Errorf("plugin %s cannot run in the browser", executablePath)
+ }
+ 
+ func command(name string, arg ...string) *exec.Cmd {
+diff --git a/pkg/cmd/util/editor/launcher_js.go b/pkg/cmd/util/editor/launcher_js.go
+new file mode 100644
+index 0000000..5ad53ee
+--- /dev/null
++++ b/pkg/cmd/util/editor/launcher_js.go
+@@ -0,0 +1,27 @@
++package editor
++
++import (
++	"errors"
++	"fmt"
++	"path/filepath"
++	"strings"
++)
++
++// LaunchHook opens a file in the editor of the page and returns when the
++// user has closed it.
++var LaunchHook func(path string) error
++
++// Launch opens the described or returns an error.
++func (e Editor) Launch(path string) error {
++	if LaunchHook == nil {
++		return fmt.Errorf("unable to launch the editor %q", strings.Join(e.Args, " "))
++	}
++	abs, err := filepath.Abs(path)
++	if err != nil {
++		return err
++	}
++	if err := LaunchHook(abs); err != nil {
++		return errors.Join(fmt.Errorf("there was a problem with the editor %q", strings.Join(e.Args, " ")), err)
++	}
++	return nil
++}
+diff --git a/pkg/cmd/util/editor/launcher_others.go b/pkg/cmd/util/editor/launcher_others.go
+index 495e09a..372e138 100644
+--- a/pkg/cmd/util/editor/launcher_others.go
++++ b/pkg/cmd/util/editor/launcher_others.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build !windows && !js
+ 
+ /*
+ Copyright 2022 The Kubernetes Authors.
+diff --git a/pkg/util/interrupt/interrupt.go b/pkg/util/interrupt/interrupt.go
+index 0265b9f..de013b2 100644
+--- a/pkg/util/interrupt/interrupt.go
++++ b/pkg/util/interrupt/interrupt.go
+@@ -25,7 +25,7 @@ import (
+ 
+ // terminationSignals are signals that cause the program to exit in the
+ // supported platforms (linux, darwin, windows).
+-var terminationSignals = []os.Signal{syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT}
++var terminationSignals = []os.Signal{syscall.SIGINT, syscall.SIGTERM}
+ 
+ // Handler guarantees execution of notifications after a critical section (the function passed
+ // to a Run method), even in the presence of process termination. It guarantees exactly once
+diff --git a/pkg/util/term/resizeevents.go b/pkg/util/term/resizeevents.go
+index 2c99cc9..143c563 100644
+--- a/pkg/util/term/resizeevents.go
++++ b/pkg/util/term/resizeevents.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build !windows && !js
+ 
+ /*
+ Copyright 2016 The Kubernetes Authors.
+diff --git a/pkg/util/term/resizeevents_js.go b/pkg/util/term/resizeevents_js.go
+new file mode 100644
+index 0000000..b95ac84
+--- /dev/null
++++ b/pkg/util/term/resizeevents_js.go
+@@ -0,0 +1,4 @@
++package term
++
++// monitorResizeEvents does nothing: there is no terminal in the browser.
++func monitorResizeEvents(uintptr, chan<- TerminalSize, chan struct{}) {}
+diff --git a/pkg/util/umask.go b/pkg/util/umask.go
+index 3b4b06c..99559ae 100644
+--- a/pkg/util/umask.go
++++ b/pkg/util/umask.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build !windows && !js
+ 
+ /*
+ Copyright 2014 The Kubernetes Authors.
+diff --git a/pkg/util/umask_js.go b/pkg/util/umask_js.go
+new file mode 100644
+index 0000000..9d20614
+--- /dev/null
++++ b/pkg/util/umask_js.go
+@@ -0,0 +1,4 @@
++package util
++
++// Umask is a no-op in the browser.
++func Umask(int) (int, error) { return 0, nil }

@@ -91,12 +91,12 @@ func TestDiscovery(t *testing.T) {
 			t.Errorf("/api/v1 misses %s", want)
 		}
 	}
-	for _, gv := range []string{"/apis/apps/v1", "/apis/networking.k8s.io/v1"} {
+	for _, gv := range []string{"/apis/apps/v1", "/apis/batch/v1", "/apis/networking.k8s.io/v1"} {
 		if code, _ = do(t, ts, "GET", gv, "", ""); code != 200 {
 			t.Fatalf("%s: %d", gv, code)
 		}
 	}
-	if code, _ = do(t, ts, "GET", "/apis/batch/v1", "", ""); code != 404 {
+	if code, _ = do(t, ts, "GET", "/apis/example.com/v1", "", ""); code != 404 {
 		t.Fatalf("unsupported group should be 404, got %d", code)
 	}
 	code, body = do(t, ts, "GET", "/openapi/v3", "", "")
@@ -213,8 +213,8 @@ func TestLogsAndExec(t *testing.T) {
 	if code != 200 || !strings.Contains(body, "nginx") {
 		t.Fatalf("logs: %d %s", code, body)
 	}
-	code, body = do(t, ts, "POST", "/api/v1/namespaces/default/pods/"+name+"/exec", "", "")
-	if code != 400 || !strings.Contains(body, "simulated") {
+	code, body = do(t, ts, "POST", "/api/v1/namespaces/default/pods/"+name+"/exec?command=ls", "", "")
+	if code != 400 || !strings.Contains(body, "WebSocket") {
 		t.Fatalf("exec: %d %s", code, body)
 	}
 }

@@ -45,6 +45,21 @@ jobs:
           version: v2.15.0   # keep in sync with GOLANGCI_LINT_VERSION in the Makefile
           args: --build-tags e2e
 
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build the browser module and test it under Node
+        run: make test-wasm
+        env:
+          BROTLI_QUALITY: "5"
+
   package:
     runs-on: ubuntu-latest
     steps:
@@ -54,6 +69,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Install brotli (browser module)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends brotli
       - name: GoReleaser config check and snapshot (archives, .deb, .rpm, cask)
         uses: goreleaser/goreleaser-action@v6
         with:

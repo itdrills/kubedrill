@@ -5,29 +5,34 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	jsonpatch "gopkg.in/evanphx/json-patch.v4"
-	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	certificatesv1 "k8s.io/api/certificates/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer/protobuf"
 	"k8s.io/apimachinery/pkg/types"
+	utiljson "k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/scheme"
 	kjson "sigs.k8s.io/json"
 	"sigs.k8s.io/yaml"
 
 	"github.com/itdrills/kubedrill/internal/registry"
+	"github.com/itdrills/kubedrill/internal/sim"
 )
 
 // request is a parsed resource request.
@@ -36,16 +41,14 @@ type request struct {
 	namespace   string
 	name        string
 	subresource string
+	// stored is the resource under which the objects are kept.
+	stored *registry.Resource
 }
 
-func (s *Server) parse(gv schema.GroupVersion, rest string) (*request, bool, error) {
+func (s *Server) parse(gv schema.GroupVersion, rest string) (*request, error) {
 	segs := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(segs) == 1 && segs[0] == "" {
-		return nil, true, nil // discovery
-	}
 	lookup := func(name string) *registry.Resource {
-		r, _ := registry.Lookup(gv.WithResource(name))
-		return r
+		return s.Cluster.Lookup(gv.WithResource(name))
 	}
 	req := &request{}
 	if segs[0] == "namespaces" && len(segs) >= 3 && lookup(segs[2]) != nil && segs[2] != "status" && segs[2] != "finalize" {
@@ -54,7 +57,7 @@ func (s *Server) parse(gv schema.GroupVersion, rest string) (*request, bool, err
 	}
 	req.res = lookup(segs[0])
 	if req.res == nil {
-		return nil, false, notFoundPath()
+		return nil, notFoundPath()
 	}
 	if len(segs) > 1 {
 		req.name = segs[1]
@@ -63,40 +66,95 @@ func (s *Server) parse(gv schema.GroupVersion, rest string) (*request, bool, err
 		req.subresource = segs[2]
 	}
 	if len(segs) > 3 {
-		return nil, false, notFoundPath()
+		return nil, notFoundPath()
 	}
 	if req.res.Namespaced && req.namespace == "" && req.name != "" {
-		return nil, false, notFoundPath()
+		return nil, notFoundPath()
 	}
 	if !req.res.Namespaced && req.namespace != "" {
-		return nil, false, notFoundPath()
+		return nil, notFoundPath()
 	}
 	if req.subresource != "" {
-		ok := false
-		for _, sr := range req.res.Subresources {
-			if sr == req.subresource {
-				ok = true
-			}
-		}
-		if !ok {
-			return nil, false, notFoundPath()
+		if !slices.Contains(req.res.Subresources, req.subresource) {
+			return nil, notFoundPath()
 		}
 	}
-	return req, false, nil
+	req.stored = req.res.Stored()
+	return req, nil
 }
 
-func (s *Server) serveResource(w http.ResponseWriter, r *http.Request, gv schema.GroupVersion, rest string, known bool) {
-	if !known || registry.ForGroupVersion(gv) == nil {
-		writeStatus(w, notFoundPath())
+// attributes describes a request for authorization and for the recorder.
+func attributes(r *http.Request, req *request) sim.Attributes {
+	a := sim.Attributes{Namespace: req.namespace, Group: req.res.GVR.Group, Resource: req.res.GVR.Resource, Subresource: req.subresource, Name: req.name}
+	if a.Resource == "namespaces" {
+		a.Namespace = a.Name
+	}
+	w := r.URL.Query().Get("watch")
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		switch {
+		case w == "true" || w == "1":
+			a.Verb = "watch"
+		case req.name == "":
+			a.Verb = "list"
+		default:
+			a.Verb = "get"
+		}
+		if req.subresource == "exec" || req.subresource == "attach" || req.subresource == "portforward" {
+			// WebSocket requests are GET requests but count as create.
+			a.Verb = "create"
+		}
+	case http.MethodPost:
+		a.Verb = "create"
+	case http.MethodPut:
+		a.Verb = "update"
+	case http.MethodPatch:
+		a.Verb = "patch"
+	case http.MethodDelete:
+		if a.Verb = "delete"; req.name == "" {
+			a.Verb = "deletecollection"
+		}
+	}
+	return a
+}
+
+func record(r *http.Request, a sim.Attributes) {
+	fn, ok := r.Context().Value(recorderKey).(func(Access))
+	if !ok {
 		return
 	}
-	req, discovery, err := s.parse(gv, rest)
+	q := r.URL.Query()
+	acc := Access{Verb: a.Verb, Group: a.Group, Resource: a.Resource, Subresource: a.Subresource, Namespace: a.Namespace, Name: a.Name,
+		LabelSelector: q.Get("labelSelector"), FieldSelector: q.Get("fieldSelector"), DryRun: q.Has("dryRun")}
+	for _, k := range []string{"container", "previous", "tailLines", "sinceSeconds", "sinceTime", "timestamps", "command", "follow"} {
+		if v := q[k]; len(v) > 0 {
+			if acc.Query == nil {
+				acc.Query = map[string][]string{}
+			}
+			acc.Query[k] = v
+		}
+	}
+	fn(acc)
+}
+
+func (s *Server) serveResource(w http.ResponseWriter, r *http.Request, gv schema.GroupVersion, rest string, user sim.User) {
+	req, err := s.parse(gv, rest)
 	if err != nil {
 		writeStatus(w, err)
 		return
 	}
-	if discovery {
-		writeJSON(w, http.StatusOK, resourceList(gv))
+	a := attributes(r, req)
+	if a.Resource == "pods" && a.Subresource == "" && a.Verb == "list" {
+		// Field selectors on the name count as access to that object.
+		a.Name = ""
+	}
+	if err := s.authorize(user, a); err != nil {
+		writeStatus(w, err)
+		return
+	}
+	record(r, a)
+	if req.res.Virtual {
+		s.serveVirtual(w, r, req, user)
 		return
 	}
 	q := r.URL.Query()
@@ -105,15 +163,23 @@ func (s *Server) serveResource(w http.ResponseWriter, r *http.Request, gv schema
 	case "log":
 		s.serveLogs(w, r, req)
 		return
-	case "exec", "portforward", "attach":
-		writeStatus(w, apierrors.NewBadRequest(fmt.Sprintf(
-			"%s is not available in the simulator: containers are simulated and no processes run. "+
-				"Use 'kubectl logs', 'kubectl describe' and 'kubectl get events' to inspect workloads.", req.subresource)))
+	case "portforward":
+		writeStatus(w, apierrors.NewBadRequest(errNoPortForward.Error()))
+		return
+	case "exec", "attach":
+		s.serveStream(w, r, req)
+		return
+	case "eviction":
+		s.serveEviction(w, r, req, dryRun)
+		return
+	case "token":
+		s.serveToken(w, r, req)
 		return
 	case "scale":
 		s.serveScale(w, r, req, dryRun)
 		return
 	}
+	defer s.Cluster.TakeWarnings()
 	switch r.Method {
 	case http.MethodGet:
 		if req.name == "" {
@@ -124,7 +190,7 @@ func (s *Server) serveResource(w http.ResponseWriter, r *http.Request, gv schema
 			s.serveList(w, r, req)
 			return
 		}
-		obj, err := s.Cluster.Store.Get(req.res.GVR, req.namespace, req.name)
+		obj, err := s.Cluster.Store.Get(req.stored.GVR, req.namespace, req.name)
 		if err != nil {
 			writeStatus(w, err)
 			return
@@ -153,7 +219,11 @@ func (s *Server) serveResource(w http.ResponseWriter, r *http.Request, gv schema
 			}
 			m.SetNamespace(req.namespace)
 		}
-		out, err := s.Cluster.Create(req.res, obj, dryRun)
+		if csr, ok := obj.(*certificatesv1.CertificateSigningRequest); ok {
+			csr.Spec.Username, csr.Spec.Groups, csr.Spec.UID, csr.Spec.Extra = user.Name, user.Groups, user.UID, nil
+		}
+		out, err := s.Cluster.Create(req.stored, req.store(obj), dryRun)
+		setWarnings(w, s.Cluster.TakeWarnings())
 		if err != nil {
 			writeStatus(w, err)
 			return
@@ -173,7 +243,13 @@ func (s *Server) serveResource(w http.ResponseWriter, r *http.Request, gv schema
 		}
 		m.SetName(req.name)
 		m.SetNamespace(req.namespace)
-		out, err := s.Cluster.Update(req.res, obj, req.subresource, dryRun)
+		var out runtime.Object
+		if req.subresource == "approval" {
+			out, err = s.Cluster.Mutate(req.stored, req.namespace, req.name, "status", dryRun, func(cur runtime.Object) (runtime.Object, error) { return approve(cur, obj), nil })
+		} else {
+			out, err = s.Cluster.Update(req.stored, req.store(obj), req.subresource, dryRun)
+		}
+		setWarnings(w, s.Cluster.TakeWarnings())
 		if err != nil {
 			writeStatus(w, err)
 			return
@@ -187,7 +263,7 @@ func (s *Server) serveResource(w http.ResponseWriter, r *http.Request, gv schema
 			return
 		}
 		prop := deletePropagation(r)
-		out, err := s.Cluster.Delete(req.res, req.namespace, req.name, prop, dryRun)
+		out, err := s.Cluster.Delete(req.stored, req.namespace, req.name, prop, dryRun)
 		if err != nil {
 			writeStatus(w, err)
 			return
@@ -196,6 +272,14 @@ func (s *Server) serveResource(w http.ResponseWriter, r *http.Request, gv schema
 	default:
 		writeStatus(w, apierrors.NewMethodNotSupported(req.res.GVR.GroupResource(), r.Method))
 	}
+}
+
+// store converts a decoded object to the storage version.
+func (r *request) store(o runtime.Object) runtime.Object {
+	if r.res.ToStorage != nil {
+		return r.res.ToStorage(o)
+	}
+	return o
 }
 
 func setWarnings(w http.ResponseWriter, warnings []string) {
@@ -246,6 +330,9 @@ func decodeBody(r *http.Request, res *registry.Resource, data []byte) (runtime.O
 }
 
 func decodeJSON(validation string, res *registry.Resource, data []byte) (runtime.Object, []string, error) {
+	if res.CRD != nil {
+		return decodeCustom(validation, res, data)
+	}
 	obj := res.New()
 	var tm metav1.TypeMeta
 	_ = json.Unmarshal(data, &tm)
@@ -276,6 +363,34 @@ func decodeJSON(validation string, res *registry.Resource, data []byte) (runtime
 	return obj, msgs, nil
 }
 
+// decodeCustom decodes a custom resource: unknown fields are pruned.
+func decodeCustom(validation string, res *registry.Resource, data []byte) (runtime.Object, []string, error) {
+	u := &unstructured.Unstructured{}
+	if err := utiljson.Unmarshal(data, &u.Object); err != nil {
+		return nil, nil, apierrors.NewBadRequest("error decoding patch: " + err.Error())
+	}
+	if u.Object == nil {
+		u.Object = map[string]any{}
+	}
+	if k := u.GetKind(); k != "" && k != res.Kind {
+		return nil, nil, apierrors.NewBadRequest(fmt.Sprintf("the kind in the data (%s) does not match the expected kind (%s)", k, res.Kind))
+	}
+	if v := u.GetAPIVersion(); v != "" && v != res.GVR.GroupVersion().String() {
+		return nil, nil, apierrors.NewBadRequest(fmt.Sprintf("the API version in the data (%s) does not match the expected API version (%s)", v, res.GVR.GroupVersion()))
+	}
+	u.SetGroupVersionKind(res.GVK())
+	var msgs []string
+	for _, p := range sim.PruneUnknown(res, u.Object) {
+		msgs = append(msgs, fmt.Sprintf("unknown field %q", p))
+	}
+	if validation == "Ignore" {
+		msgs = nil
+	} else if validation != "Warn" && validation != "" && len(msgs) > 0 {
+		return nil, nil, apierrors.NewBadRequest(fmt.Sprintf("%s in version %q cannot be handled as a %s: strict decoding error: %s", res.Kind, res.GVR.Version, res.Kind, strings.Join(msgs, ", ")))
+	}
+	return u, msgs, nil
+}
+
 // selectors
 
 func listOptions(r *http.Request) (labels.Selector, fields.Selector, error) {
@@ -299,11 +414,45 @@ func listOptions(r *http.Request) (labels.Selector, fields.Selector, error) {
 	return ls, fs, nil
 }
 
+// fieldLabels are the field selectors the API server supports besides
+// metadata.name and metadata.namespace.
+var fieldLabels = map[string][]string{
+	"Pod": {"spec.nodeName", "spec.restartPolicy", "spec.schedulerName", "spec.serviceAccountName", "spec.hostNetwork", "status.phase", "status.podIP", "status.podIPs", "status.nominatedNodeName"},
+	"Event": {"involvedObject.kind", "involvedObject.namespace", "involvedObject.name", "involvedObject.uid", "involvedObject.apiVersion",
+		"involvedObject.resourceVersion", "involvedObject.fieldPath", "reason", "reportingComponent", "source", "type"},
+	"Node": {"spec.unschedulable"}, "Namespace": {"status.phase"}, "Secret": {"type"}, "ReplicaSet": {"status.replicas"}, "Job": {"status.successful"},
+	"Service": {"spec.clusterIP", "spec.type"}, "CertificateSigningRequest": {"spec.signerName"},
+}
+
+func checkFields(res *registry.Resource, fs fields.Selector) error {
+	allowed := fieldLabels[res.Kind]
+	if v := res.Version(); v != nil {
+		for _, f := range v.SelectableFields {
+			allowed = append(allowed, strings.TrimPrefix(f.JSONPath, "."))
+		}
+	}
+	for _, q := range fs.Requirements() {
+		if q.Field != "metadata.name" && (q.Field != "metadata.namespace" || !res.Namespaced) && !slices.Contains(allowed, q.Field) {
+			if res.CRD != nil || fieldLabels[res.Kind] != nil {
+				return apierrors.NewBadRequest(fmt.Sprintf("field label not supported: %s", q.Field))
+			}
+			return apierrors.NewBadRequest(fmt.Sprintf("%q is not a known field selector: only \"metadata.name\", \"metadata.namespace\"", q.Field))
+		}
+	}
+	return nil
+}
+
+// fieldAliases maps selector names to the JSON path of the value.
+var fieldAliases = map[string]string{"source": "source.component", "reportingComponent": "reportingComponent", "status.successful": "status.succeeded"}
+
 // fieldValue resolves a dotted field path ("spec.nodeName") on an object.
 func fieldValue(obj runtime.Object, path string) string {
 	u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
 		return ""
+	}
+	if p, ok := fieldAliases[path]; ok {
+		path = p
 	}
 	var cur any = u
 	for _, p := range strings.Split(path, ".") {
@@ -315,6 +464,12 @@ func fieldValue(obj runtime.Object, path string) string {
 	}
 	switch v := cur.(type) {
 	case nil:
+		switch path {
+		case "spec.unschedulable", "spec.hostNetwork":
+			return "false"
+		case "status.succeeded", "status.replicas":
+			return "0"
+		}
 		return ""
 	case string:
 		return v
@@ -352,11 +507,14 @@ func matches(obj runtime.Object, ls labels.Selector, fs fields.Selector) bool {
 
 func (s *Server) serveList(w http.ResponseWriter, r *http.Request, req *request) {
 	ls, fs, err := listOptions(r)
+	if err == nil {
+		err = checkFields(req.res, fs)
+	}
 	if err != nil {
 		writeStatus(w, err)
 		return
 	}
-	objs, rv := s.Cluster.Store.List(req.res.GVR, req.namespace)
+	objs, rv := s.Cluster.Store.List(req.stored.GVR, req.namespace)
 	var items []runtime.Object
 	for _, o := range objs {
 		if matches(o, ls, fs) {
@@ -386,7 +544,7 @@ func (s *Server) serveDeleteCollection(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 	prop := deletePropagation(r)
-	objs, rv := s.Cluster.Store.List(req.res.GVR, req.namespace)
+	objs, rv := s.Cluster.Store.List(req.stored.GVR, req.namespace)
 	var deleted []runtime.Object
 	for _, o := range objs {
 		if !matches(o, ls, fs) {
@@ -396,7 +554,7 @@ func (s *Server) serveDeleteCollection(w http.ResponseWriter, r *http.Request, r
 		if req.res.Kind == "Namespace" {
 			continue
 		}
-		if out, err := s.Cluster.Delete(req.res, m.GetNamespace(), m.GetName(), prop, dryRun); err == nil {
+		if out, err := s.Cluster.Delete(req.stored, m.GetNamespace(), m.GetName(), prop, dryRun); err == nil {
 			deleted = append(deleted, encodeObject(req.res, out))
 		}
 	}
@@ -424,7 +582,7 @@ func (s *Server) serveWatch(w http.ResponseWriter, r *http.Request, req *request
 			return
 		}
 	}
-	ch, cancel, err := s.Cluster.Store.Watch(req.res.GVR, req.namespace, fromRV, sendInitial)
+	ch, cancel, err := s.Cluster.Store.Watch(req.stored.GVR, req.namespace, fromRV, sendInitial)
 	if err != nil {
 		writeStatus(w, err)
 		return
@@ -517,7 +675,7 @@ func (s *Server) servePatch(w http.ResponseWriter, r *http.Request, req *request
 	var warnings []string
 	if pt == types.ApplyYAMLPatchType || pt == types.ApplyCBORPatchType {
 		if pt == types.ApplyCBORPatchType {
-			writeStatus(w, unsupportedMediaType(string(pt)))
+			writeStatus(w, unsupportedMediaType(string(pt), req.res.CRD != nil))
 			return
 		}
 		jdata, err := yaml.YAMLToJSON(data)
@@ -526,8 +684,13 @@ func (s *Server) servePatch(w http.ResponseWriter, r *http.Request, req *request
 			return
 		}
 		data = jdata
+		if req.res.CRD != nil {
+			pt = types.MergePatchType
+		} else {
+			pt = types.StrategicMergePatchType
+		}
 		// Server-side apply (simplified): create if missing, otherwise merge.
-		if _, err := s.Cluster.Store.Get(req.res.GVR, req.namespace, req.name); apierrors.IsNotFound(err) && req.subresource == "" {
+		if _, err := s.Cluster.Store.Get(req.stored.GVR, req.namespace, req.name); apierrors.IsNotFound(err) && req.subresource == "" {
 			obj, warns, err := decodeJSON(validation, req.res, data)
 			if err != nil {
 				writeStatus(w, err)
@@ -539,7 +702,8 @@ func (s *Server) servePatch(w http.ResponseWriter, r *http.Request, req *request
 			if req.res.Namespaced {
 				m.SetNamespace(req.namespace)
 			}
-			out, err := s.Cluster.Create(req.res, obj, dryRun)
+			out, err := s.Cluster.Create(req.stored, req.store(obj), dryRun)
+			setWarnings(w, s.Cluster.TakeWarnings())
 			if err != nil {
 				writeStatus(w, err)
 				return
@@ -547,36 +711,28 @@ func (s *Server) servePatch(w http.ResponseWriter, r *http.Request, req *request
 			writeJSON(w, http.StatusCreated, encodeObject(req.res, out))
 			return
 		}
-		pt = types.StrategicMergePatchType
 	}
-	out, err := s.Cluster.Mutate(req.res, req.namespace, req.name, req.subresource, dryRun, func(cur runtime.Object) (runtime.Object, error) {
+	if req.res.CRD != nil && pt == types.StrategicMergePatchType {
+		writeStatus(w, unsupportedMediaType(string(pt), true))
+		return
+	}
+	sub := req.subresource
+	if sub == "approval" {
+		sub = "status"
+	}
+	out, err := s.Cluster.Mutate(req.stored, req.namespace, req.name, sub, dryRun, func(cur runtime.Object) (runtime.Object, error) {
 		orig, err := json.Marshal(encodeObject(req.res, cur))
 		if err != nil {
 			return nil, err
 		}
-		var patched []byte
 		switch pt {
-		case types.JSONPatchType:
-			p, err := jsonpatch.DecodePatch(data)
-			if err != nil {
-				return nil, apierrors.NewBadRequest(err.Error())
-			}
-			patched, err = p.Apply(orig)
-			if err != nil {
-				return nil, apierrors.NewBadRequest("the JSON patch could not be applied: " + err.Error())
-			}
-		case types.MergePatchType:
-			patched, err = jsonpatch.MergePatch(orig, data)
-			if err != nil {
-				return nil, apierrors.NewBadRequest(err.Error())
-			}
-		case types.StrategicMergePatchType:
-			patched, err = strategicpatch.StrategicMergePatch(orig, data, req.res.New())
-			if err != nil {
-				return nil, apierrors.NewBadRequest(err.Error())
-			}
+		case types.JSONPatchType, types.MergePatchType, types.StrategicMergePatchType:
 		default:
-			return nil, unsupportedMediaType(string(pt))
+			return nil, unsupportedMediaType(string(pt), req.res.CRD != nil)
+		}
+		patched, err := applyPatch(pt, orig, data, req.res.New())
+		if err != nil {
+			return nil, err
 		}
 		obj, warns, err := decodeJSON(validation, req.res, patched)
 		if err != nil {
@@ -589,8 +745,9 @@ func (s *Server) servePatch(w http.ResponseWriter, r *http.Request, req *request
 		if m.GetResourceVersion() == cm.GetResourceVersion() {
 			m.SetResourceVersion("")
 		}
-		return obj, nil
+		return req.store(obj), nil
 	})
+	warnings = append(warnings, s.Cluster.TakeWarnings()...)
 	if err != nil {
 		writeStatus(w, err)
 		return
@@ -599,34 +756,54 @@ func (s *Server) servePatch(w http.ResponseWriter, r *http.Request, req *request
 	writeJSON(w, http.StatusOK, encodeObject(req.res, out))
 }
 
-// serveScale implements the scale subresource for deployments and replicasets.
+// scalePaths returns where a resource keeps the values of its scale
+// subresource.
+func scalePaths(res *registry.Resource) (spec, status, selector []string) {
+	split := func(p string) []string { return strings.Split(strings.TrimPrefix(p, "."), ".") }
+	if v := res.Version(); v != nil && v.Subresources != nil && v.Subresources.Scale != nil {
+		sc := v.Subresources.Scale
+		spec, status = split(sc.SpecReplicasPath), split(sc.StatusReplicasPath)
+		if sc.LabelSelectorPath != nil {
+			selector = split(*sc.LabelSelectorPath)
+		}
+		return spec, status, selector
+	}
+	return []string{"spec", "replicas"}, []string{"status", "replicas"}, nil
+}
+
+// serveScale implements the scale subresource.
 func (s *Server) serveScale(w http.ResponseWriter, r *http.Request, req *request, dryRun bool) {
-	toScale := func(obj runtime.Object) *autoscalingv1.Scale {
+	specPath, statusPath, selPath := scalePaths(req.res)
+	toScale := func(obj runtime.Object) (*autoscalingv1.Scale, map[string]any) {
 		sc := &autoscalingv1.Scale{TypeMeta: metav1.TypeMeta{Kind: "Scale", APIVersion: "autoscaling/v1"}}
 		m, _ := meta.Accessor(obj)
 		sc.ObjectMeta = metav1.ObjectMeta{Name: m.GetName(), Namespace: m.GetNamespace(), UID: m.GetUID(),
 			ResourceVersion: m.GetResourceVersion(), CreationTimestamp: m.GetCreationTimestamp()}
-		switch o := obj.(type) {
-		case *appsv1.Deployment:
-			sc.Spec.Replicas = *o.Spec.Replicas
-			sc.Status.Replicas = o.Status.Replicas
-			sel, _ := metav1.LabelSelectorAsSelector(o.Spec.Selector)
-			sc.Status.Selector = sel.String()
-		case *appsv1.ReplicaSet:
-			sc.Spec.Replicas = *o.Spec.Replicas
-			sc.Status.Replicas = o.Status.Replicas
-			sel, _ := metav1.LabelSelectorAsSelector(o.Spec.Selector)
-			sc.Status.Selector = sel.String()
+		u, _ := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		n, _, _ := unstructured.NestedInt64(u, specPath...)
+		sc.Spec.Replicas = int32(n) //nolint:gosec // replica counts are small
+		n, _, _ = unstructured.NestedInt64(u, statusPath...)
+		sc.Status.Replicas = int32(n) //nolint:gosec // replica counts are small
+		if selPath != nil {
+			sc.Status.Selector, _, _ = unstructured.NestedString(u, selPath...)
+		} else if sel, ok, _ := unstructured.NestedMap(u, "spec", "selector"); ok {
+			var ls metav1.LabelSelector
+			if runtime.DefaultUnstructuredConverter.FromUnstructured(sel, &ls) == nil {
+				if x, err := metav1.LabelSelectorAsSelector(&ls); err == nil {
+					sc.Status.Selector = x.String()
+				}
+			}
 		}
-		return sc
+		return sc, u
 	}
 	if r.Method == http.MethodGet {
-		obj, err := s.Cluster.Store.Get(req.res.GVR, req.namespace, req.name)
+		obj, err := s.Cluster.Store.Get(req.stored.GVR, req.namespace, req.name)
 		if err != nil {
 			writeStatus(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, toScale(obj))
+		sc, _ := toScale(obj)
+		writeJSON(w, http.StatusOK, sc)
 		return
 	}
 	data, err := io.ReadAll(r.Body)
@@ -635,41 +812,42 @@ func (s *Server) serveScale(w http.ResponseWriter, r *http.Request, req *request
 		return
 	}
 	pt := types.PatchType(strings.Split(r.Header.Get("Content-Type"), ";")[0])
-	out, err := s.Cluster.Mutate(req.res, req.namespace, req.name, "", dryRun, func(cur runtime.Object) (runtime.Object, error) {
-		sc := toScale(cur)
+	out, err := s.Cluster.Mutate(req.stored, req.namespace, req.name, "", dryRun, func(cur runtime.Object) (runtime.Object, error) {
+		sc, u := toScale(cur)
 		orig, _ := json.Marshal(sc)
-		var next []byte
-		switch {
-		case r.Method == http.MethodPut:
-			next = data
-		case pt == types.JSONPatchType:
-			p, err := jsonpatch.DecodePatch(data)
-			if err != nil {
-				return nil, apierrors.NewBadRequest(err.Error())
-			}
-			if next, err = p.Apply(orig); err != nil {
-				return nil, apierrors.NewBadRequest(err.Error())
-			}
-		default:
-			if next, err = jsonpatch.MergePatch(orig, data); err != nil {
-				return nil, apierrors.NewBadRequest(err.Error())
-			}
-		}
 		var want autoscalingv1.Scale
-		if err := json.Unmarshal(next, &want); err != nil {
-			return nil, apierrors.NewBadRequest(err.Error())
+		if r.Method == http.MethodPut {
+			if _, _, err := protoSerializer.Decode(data, nil, &want); err != nil {
+				if err := json.Unmarshal(data, &want); err != nil {
+					return nil, apierrors.NewBadRequest(err.Error())
+				}
+			}
+		} else {
+			next, err := applyPatch(pt, orig, data, nil)
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(next, &want); err != nil {
+				return nil, apierrors.NewBadRequest(err.Error())
+			}
 		}
 		if want.ResourceVersion != "" && want.ResourceVersion != sc.ResourceVersion {
 			return nil, apierrors.NewConflict(req.res.GVR.GroupResource(), req.name, fmt.Errorf("the object has been modified; please apply your changes to the latest version and try again"))
 		}
 		if want.Spec.Replicas < 0 {
-			return nil, apierrors.NewInvalid(schema.GroupKind{Group: "autoscaling", Kind: "Scale"}, req.name, nil)
+			return nil, apierrors.NewInvalid(schema.GroupKind{Group: "autoscaling", Kind: "Scale"}, req.name,
+				field.ErrorList{field.Invalid(field.NewPath("spec", "replicas"), want.Spec.Replicas, "must be greater than or equal to 0")})
 		}
-		switch o := cur.(type) {
-		case *appsv1.Deployment:
-			o.Spec.Replicas = &want.Spec.Replicas
-		case *appsv1.ReplicaSet:
-			o.Spec.Replicas = &want.Spec.Replicas
+		if err := unstructured.SetNestedField(u, int64(want.Spec.Replicas), specPath...); err != nil {
+			return nil, err
+		}
+		if cu, ok := cur.(*unstructured.Unstructured); ok {
+			cu.Object = u
+		} else {
+			cur = req.stored.New()
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u, cur); err != nil {
+				return nil, err
+			}
 		}
 		m, _ := meta.Accessor(cur)
 		m.SetResourceVersion("")
@@ -679,37 +857,36 @@ func (s *Server) serveScale(w http.ResponseWriter, r *http.Request, req *request
 		writeStatus(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toScale(out))
+	sc, _ := toScale(out)
+	writeJSON(w, http.StatusOK, sc)
 }
 
-func (s *Server) serveLogs(w http.ResponseWriter, r *http.Request, req *request) {
-	q := r.URL.Query()
-	lines, err := s.Cluster.Logs(req.namespace, req.name, q.Get("container"), q.Get("previous") == "true")
+// applyPatch applies a patch to a JSON document. schema is the Go type for
+// strategic merge patches; nil treats them as merge patches.
+func applyPatch(pt types.PatchType, orig, data []byte, schema runtime.Object) ([]byte, error) {
+	if pt == types.JSONPatchType {
+		p, err := jsonpatch.DecodePatch(data)
+		if err != nil {
+			return nil, apierrors.NewBadRequest(err.Error())
+		}
+		out, err := p.Apply(orig)
+		if err != nil {
+			return nil, &apierrors.StatusError{ErrStatus: metav1.Status{Status: metav1.StatusFailure, Code: http.StatusUnprocessableEntity,
+				Reason: metav1.StatusReasonInvalid, Message: "the server rejected our request due to an error in our request", Details: &metav1.StatusDetails{Causes: []metav1.StatusCause{{Message: err.Error()}}}}}
+		}
+		return out, nil
+	}
+	var out []byte
+	var err error
+	if pt == types.StrategicMergePatchType && schema != nil {
+		out, err = strategicpatch.StrategicMergePatch(orig, data, schema)
+	} else {
+		out, err = jsonpatch.MergePatch(orig, data)
+	}
 	if err != nil {
-		writeStatus(w, err)
-		return
+		return nil, apierrors.NewBadRequest(err.Error())
 	}
-	if t := q.Get("tailLines"); t != "" {
-		if n, err := strconv.Atoi(t); err == nil && n >= 0 && n < len(lines) {
-			lines = lines[len(lines)-n:]
-		}
-	}
-	w.Header().Set("Content-Type", "text/plain")
-	w.WriteHeader(http.StatusOK)
-	for _, l := range lines {
-		_, _ = io.WriteString(w, l+"\n")
-	}
-	if q.Get("follow") == "true" {
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		// Simulated processes produce no further output; keep the stream
-		// open like a quiet container until the client disconnects.
-		select {
-		case <-r.Context().Done():
-		case <-time.After(30 * time.Minute):
-		}
-	}
+	return out, nil
 }
 
 var protoSerializer = protobuf.NewSerializer(scheme.Scheme, scheme.Scheme)

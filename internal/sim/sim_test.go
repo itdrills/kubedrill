@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
 )
 
@@ -218,5 +220,135 @@ func TestSnapshotRestore(t *testing.T) {
 	}
 	if len(pods(c, "default", "tmp-")) != 0 {
 		t.Fatal("restore did not remove pods")
+	}
+}
+
+// States saved by v0.1.0 lack pod defaults added since then. Scaling such a
+// Deployment must not roll it out again.
+func TestNoRolloutForOlderState(t *testing.T) {
+	c, clk := newTestCluster(t)
+	if _, err := c.Create(res("deployments"), deployment("web", "nginx", 2), false); err != nil {
+		t.Fatal(err)
+	}
+	advance(c, clk, 10*time.Second)
+	strip := func(s *corev1.PodSpec) { s.EnableServiceLinks, s.DeprecatedServiceAccount = nil, "" }
+	d := getDeploy(t, c, "web")
+	strip(&d.Spec.Template.Spec)
+	rs := c.ownedReplicaSets(d)[0]
+	strip(&rs.Spec.Template.Spec)
+	rs.Labels[hashLabel] = podTemplateHash(&d.Spec.Template)
+	for gvr, o := range map[schema.GroupVersionResource]runtime.Object{gvrDeployments: d, gvrReplicaSets: rs} {
+		if _, err := c.Store.Update(gvr, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d = getDeploy(t, c, "web")
+	d.Spec.Replicas = ptr.To[int32](3)
+	if _, err := c.Update(res("deployments"), d, "", false); err != nil {
+		t.Fatal(err)
+	}
+	advance(c, clk, 10*time.Second)
+	if list := c.ownedReplicaSets(d); len(list) != 1 || *list[0].Spec.Replicas != 3 {
+		t.Fatalf("want the old replica set with 3 replicas, got %d replica sets", len(list))
+	}
+	d = getDeploy(t, c, "web")
+	if d.Status.UpdatedReplicas != 3 {
+		t.Fatalf("status does not know the replica set: %+v", d.Status)
+	}
+
+	d.Spec.Template.Spec.Containers[0].Image = "nginx:1.28"
+	if _, err := c.Update(res("deployments"), d, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(c.ownedReplicaSets(d)); n != 2 {
+		t.Fatalf("a new image needs a new replica set, got %d", n)
+	}
+}
+
+// A quota that rejects the pods must not be asked again and again.
+func TestRejectedPodsBackOff(t *testing.T) {
+	c, clk := newTestCluster(t)
+	quota := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: "default"},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{corev1.ResourceRequestsCPU: resource.MustParse("1")}}}
+	if _, err := c.Create(res("resourcequotas"), quota, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Create(res("deployments"), deployment("web", "nginx", 2), false); err != nil {
+		t.Fatal(err)
+	}
+	advance(c, clk, 40*time.Minute)
+	n := 0
+	for _, e := range listTyped[*corev1.Event](c, gvrEvents, "default") {
+		if e.Reason == "FailedCreate" {
+			n += int(max(e.Count, 1))
+		}
+	}
+	if n < 8 || n > 20 {
+		t.Errorf("%d attempts in 40 minutes, want about 12", n)
+	}
+	// The fix works without waiting for the next attempt.
+	if _, err := c.Delete(res("resourcequotas"), "default", "q", metav1.DeletePropagationBackground, false); err != nil {
+		t.Fatal(err)
+	}
+	advance(c, clk, 5*time.Second)
+	if got := len(pods(c, "default", "web-")); got != 2 {
+		t.Errorf("%d pods after the quota is gone, want 2", got)
+	}
+}
+
+func TestClusterIPsAreUnique(t *testing.T) {
+	c, _ := newTestCluster(t)
+	for i := range 12 {
+		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("s%d", i), Namespace: "default"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
+		if _, err := c.Create(res("services"), svc, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[string]string{}
+	for _, s := range listTyped[*corev1.Service](c, gvrServices, "") {
+		if other := seen[s.Spec.ClusterIP]; other != "" {
+			t.Errorf("%s and %s share %s", other, s.Name, s.Spec.ClusterIP)
+		}
+		seen[s.Spec.ClusterIP] = s.Name
+	}
+}
+
+// Output after a sleep appears at that time, also inside "sh -c", and a
+// container that ends by itself restarts while a starting state is built.
+func TestLinesAfterSleep(t *testing.T) {
+	c, clk := newTestCluster(t)
+	if err := c.Seed([]byte(`
+apiVersion: v1
+kind: Pod
+metadata:
+  name: load
+  annotations: {kubedrill.itdrills.github.io/age: 1h}
+spec:
+  containers:
+  - name: load
+    image: busybox:1.37
+    command: [sh, -c, "echo begin; sleep 600; echo broken; exit 1"]
+`), SeedOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	p := pods(c, "default", "load")[0]
+	if n := p.Status.ContainerStatuses[0].RestartCount; n < 4 || n > 6 {
+		t.Errorf("%d restarts in an hour, want about 5", n)
+	}
+	for range 200 {
+		advance(c, clk, 10*time.Second)
+		p = pods(c, "default", "load")[0]
+		if r := p.Status.ContainerStatuses[0].State.Running; r != nil && clk.Now().Sub(r.StartedAt.Time) < time.Minute {
+			break
+		}
+	}
+	now, err := c.Logs("default", "load", "", false)
+	if err != nil || strings.Join(now, ",") != "begin" {
+		t.Errorf("log of the current run: %q %v", now, err)
+	}
+	before, err := c.Logs("default", "load", "", true)
+	if err != nil || strings.Join(before, ",") != "begin,broken" {
+		t.Errorf("log of the previous run: %q %v", before, err)
 	}
 }

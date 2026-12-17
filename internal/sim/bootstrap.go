@@ -23,10 +23,12 @@ var (
 	gvrNamespaces  = corev1.SchemeGroupVersion.WithResource("namespaces")
 	gvrNodes       = corev1.SchemeGroupVersion.WithResource("nodes")
 	gvrPods        = corev1.SchemeGroupVersion.WithResource("pods")
+	gvrRCs         = corev1.SchemeGroupVersion.WithResource("replicationcontrollers")
 	gvrServices    = corev1.SchemeGroupVersion.WithResource("services")
 	gvrEndpoints   = corev1.SchemeGroupVersion.WithResource("endpoints")
 	gvrConfigMaps  = corev1.SchemeGroupVersion.WithResource("configmaps")
 	gvrSecrets     = corev1.SchemeGroupVersion.WithResource("secrets")
+	gvrEvents      = corev1.SchemeGroupVersion.WithResource("events")
 	gvrSAs         = corev1.SchemeGroupVersion.WithResource("serviceaccounts")
 	gvrDeployments = appsv1.SchemeGroupVersion.WithResource("deployments")
 	gvrReplicaSets = appsv1.SchemeGroupVersion.WithResource("replicasets")
@@ -45,11 +47,11 @@ func labelsSet(m map[string]string) labels.Set { return labels.Set(m) }
 
 // NodeSpec describes a simulated node.
 type NodeSpec struct {
-	Name         string
-	ControlPlane bool
-	CPU          string
-	Memory       string
-	IP           string
+	Name         string `json:"name"`
+	ControlPlane bool   `json:"controlPlane"`
+	CPU          string `json:"cpu"`
+	Memory       string `json:"memory"`
+	IP           string `json:"ip"`
 }
 
 // DefaultNodes is the simulated topology: one control plane, two workers.
@@ -71,9 +73,11 @@ func (c *Cluster) bootstrap() {
 	for _, ns := range []string{"default", "kube-system", "kube-public", "kube-node-lease"} {
 		c.mustCreate(res("namespaces"), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
 	}
-	for i, n := range DefaultNodes() {
+	for i, n := range c.opts.Nodes {
 		c.mustCreate(res("nodes"), c.newNode(n, i))
 	}
+	c.syncNamespaces()
+	c.ensureDefaults()
 	c.mustCreate(res("services"), &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "kubernetes", Namespace: "default", Labels: map[string]string{"component": "apiserver", "provider": "kubernetes"}},
 		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.1", Ports: []corev1.ServicePort{{Name: "https", Port: 443, TargetPort: intstr.FromInt32(6443)}}},
@@ -98,7 +102,7 @@ func (c *Cluster) bootstrap() {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-dns"}},
 				Spec: corev1.PodSpec{
-					PriorityClassName: "system-cluster-critical",
+					PriorityClassName: "system-cluster-critical", ServiceAccountName: "coredns",
 					Tolerations: []corev1.Toleration{
 						{Key: "CriticalAddonsOnly", Operator: corev1.TolerationOpExists},
 						{Key: "node-role.kubernetes.io/control-plane", Effect: corev1.TaintEffectNoSchedule},
@@ -128,30 +132,10 @@ func (c *Cluster) bootstrap() {
 			},
 		},
 	})
-	cp := DefaultNodes()[0].Name
-	for _, comp := range []struct{ name, image, cpu string }{
-		{"etcd", "registry.k8s.io/etcd:3.6.4-0", "100m"},
-		{"kube-apiserver", "registry.k8s.io/kube-apiserver:" + KubernetesVersion, "250m"},
-		{"kube-controller-manager", "registry.k8s.io/kube-controller-manager:" + KubernetesVersion, "200m"},
-		{"kube-scheduler", "registry.k8s.io/kube-scheduler:" + KubernetesVersion, "100m"},
-	} {
-		c.mustCreate(res("pods"), &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: comp.name + "-" + cp, Namespace: "kube-system",
-				Labels:      map[string]string{"component": comp.name, "tier": "control-plane"},
-				Annotations: map[string]string{"kubernetes.io/config.source": "file", "kubedrill.itdrills.github.io/static": "true"}},
-			Spec: corev1.PodSpec{
-				NodeName: cp, HostNetwork: true, PriorityClassName: "system-node-critical",
-				Tolerations: []corev1.Toleration{{Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute}},
-				Containers: []corev1.Container{{Name: comp.name, Image: comp.image,
-					Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(comp.cpu)}}}},
-			},
-		})
+	c.syncStaticPods()
+	if !c.opts.Bare {
+		c.ensureIngressAddon()
 	}
-	// Pre-pulled control-plane images: the static pods start immediately.
-	c.st.NodeImages[cp] = append(c.st.NodeImages[cp],
-		"registry.k8s.io/etcd:3.6.4-0", "registry.k8s.io/kube-apiserver:"+KubernetesVersion,
-		"registry.k8s.io/kube-controller-manager:"+KubernetesVersion, "registry.k8s.io/kube-scheduler:"+KubernetesVersion)
-	c.ensureIngressAddon()
 }
 
 func (c *Cluster) newNode(n NodeSpec, idx int) *corev1.Node {
