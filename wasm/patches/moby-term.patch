@@ -1,0 +1,71 @@
+diff --git a/term_js.go b/term_js.go
+new file mode 100644
+index 0000000..ac27253
+--- /dev/null
++++ b/term_js.go
+@@ -0,0 +1,29 @@
++package term
++
++import (
++	"errors"
++	"io"
++	"os"
++)
++
++// ErrInvalidState is returned if the state of the terminal is invalid.
++var ErrInvalidState = errors.New("Invalid terminal state")
++
++// Termios is unused in the browser.
++type Termios struct{}
++
++type terminalState struct{ termios Termios }
++
++var errBrowser = errors.New("no terminal in the browser")
++
++func stdStreams() (io.ReadCloser, io.Writer, io.Writer) { return os.Stdin, os.Stdout, os.Stderr }
++func getFdInfo(any) (uintptr, bool)                     { return 0, false }
++func getWinsize(uintptr) (*Winsize, error)              { return nil, errBrowser }
++func setWinsize(uintptr, *Winsize) error                { return errBrowser }
++func isTerminal(uintptr) bool                           { return false }
++func restoreTerminal(uintptr, *State) error             { return nil }
++func saveState(uintptr) (*State, error)                 { return nil, errBrowser }
++func disableEcho(uintptr, *State) error                 { return errBrowser }
++func setRawTerminal(uintptr) (*State, error)            { return nil, errBrowser }
++func setRawTerminalOutput(uintptr) (*State, error)      { return nil, nil }
++func makeRaw(uintptr) (*State, error)                   { return nil, errBrowser }
+diff --git a/term_unix.go b/term_unix.go
+index 579ce55..537eb4b 100644
+--- a/term_unix.go
++++ b/term_unix.go
+@@ -1,5 +1,5 @@
+-//go:build !windows
+-// +build !windows
++//go:build !windows && !js
++// +build !windows,!js
+ 
+ package term
+ 
+diff --git a/termios_nonbsd.go b/termios_nonbsd.go
+index 88b7b21..a4032a7 100644
+--- a/termios_nonbsd.go
++++ b/termios_nonbsd.go
+@@ -1,5 +1,5 @@
+-//go:build !darwin && !freebsd && !netbsd && !openbsd && !windows
+-// +build !darwin,!freebsd,!netbsd,!openbsd,!windows
++//go:build !darwin && !freebsd && !netbsd && !openbsd && !windows && !js
++// +build !darwin,!freebsd,!netbsd,!openbsd,!windows,!js
+ 
+ package term
+ 
+diff --git a/termios_unix.go b/termios_unix.go
+index 60c8237..d41f5e3 100644
+--- a/termios_unix.go
++++ b/termios_unix.go
+@@ -1,5 +1,5 @@
+-//go:build !windows
+-// +build !windows
++//go:build !windows && !js
++// +build !windows,!js
+ 
+ package term
+ 

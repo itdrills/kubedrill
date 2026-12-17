@@ -6,7 +6,7 @@ PLATFORMS   ?= darwin/arm64 darwin/amd64 linux/amd64 linux/arm64
 K8S_VERSION ?= v1.37.2
 GO          ?= go
 
-.PHONY: help build test e2e lint fmt vet package snapshot brew-formula brew-local-install brew-uninstall smoke-test clean openapi
+.PHONY: help build test e2e lint fmt vet package snapshot brew-formula brew-local-install brew-uninstall smoke-test clean openapi wasm test-wasm
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
@@ -32,6 +32,12 @@ GOLANGCI_LINT_VERSION ?= v2.15.0
 lint: vet ## gofmt check + go vet + golangci-lint (same pinned version as CI)
 	@out=$$(gofmt -l cmd internal test); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 	$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run --build-tags e2e ./...
+
+wasm: ## Build dist/kubedrill.wasm (kubectl + simulator for the browser)
+	./scripts/build-wasm.sh
+
+test-wasm: wasm ## Run the browser package tests under Node
+	node --test web/test/*.test.mjs
 
 package: ## Cross-compile release tarballs + checksums into dist/
 	./scripts/package.sh "$(VERSION)" "$(PLATFORMS)"

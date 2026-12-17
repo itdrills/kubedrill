@@ -1,4 +1,0 @@
-package util
-
-// Umask is a no-op in the browser.
-func Umask(int) (int, error) { return 0, nil }
