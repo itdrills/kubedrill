@@ -10,4 +10,7 @@ works offline and kubectl uses server-side field validation. They describe the
 full upstream API; the simulator implements only the subset documented in the
 README ("Supported subset").
 
+`internal/sim/defaults/rbac.json.gz` is generated from the RBAC bootstrap policy of
+the same tag (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/testdata`).
+
 Refresh with `make openapi K8S_VERSION=v1.37.2`.

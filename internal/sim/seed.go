@@ -258,7 +258,7 @@ func (c *Cluster) replay(clock *FakeClock, now time.Time, objs []seedObject, nod
 		if j < len(objs) {
 			next = now.Add(-objs[j].age)
 		}
-		c.settle(clock, next, 150)
+		c.settle(clock, next, 250)
 		i = j
 	}
 	if d := now.Sub(clock.Now()); d > 0 {
@@ -305,23 +305,23 @@ func (c *Cluster) seedOne(x seedObject) error {
 	return err
 }
 
-// settle advances the clock until nothing changes any more: first in steps of
-// one second, later in larger ones for workloads that keep crashing.
+// settle advances the clock until nothing changes any more. Containers that
+// keep failing are followed from one restart to the next, at most budget steps.
 func (c *Cluster) settle(clock *FakeClock, until time.Time, budget int) {
 	quiet := 0
-	for i := 0; i < budget && quiet < 12; i++ {
-		step := time.Second
-		if i > 60 {
-			step = 15 * time.Second
+	for range budget {
+		next := clock.Now().Add(time.Second)
+		if quiet >= 12 {
+			if next = c.nextWake(clock.Now()); next.IsZero() {
+				return
+			}
+			quiet = 8
 		}
-		if i > 110 {
-			step = 2 * time.Minute
-		}
-		if clock.Now().Add(step).After(until) {
+		if next.After(until) {
 			return
 		}
 		before := c.Store.ResourceVersion()
-		clock.Advance(step)
+		clock.Advance(next.Sub(clock.Now()))
 		c.Tick()
 		if c.Store.ResourceVersion() == before {
 			quiet++
@@ -329,4 +329,19 @@ func (c *Cluster) settle(clock *FakeClock, until time.Time, budget int) {
 			quiet = 0
 		}
 	}
+}
+
+// nextWake is the next time at which a waiting container does something.
+func (c *Cluster) nextWake(now time.Time) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var next time.Time
+	for _, rt := range c.st.Pods {
+		for _, ct := range rt.Containers {
+			if ct.NextAt.After(now) && (next.IsZero() || ct.NextAt.Before(next)) {
+				next = ct.NextAt
+			}
+		}
+	}
+	return next
 }

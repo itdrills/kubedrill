@@ -3,6 +3,9 @@
 #   $ kubectl ..  one command; "< file" feeds stdin
 #   ? N           expected exit code of the command above (default 0)
 #   > regex       must match stdout+stderr of the command above (repeatable)
+#   ! N           press Ctrl+C after N milliseconds
+#   % N           wait N milliseconds before the next command (20 simulated
+#                 seconds pass per second)
 #   ~ reason      known not to behave like a real cluster
 
 ## Cluster and discovery
@@ -220,8 +223,8 @@ $ kubectl wait --for=jsonpath={.status.phase}=Succeeded pod/once --timeout=60s
 $ kubectl logs once
 > ^hello
 $ kubectl attach cfg --stdin=false
-> .*
-~ attaching to a quiet container only returns when interrupted
+! 1000
+? 130
 $ kubectl debug cfg --image=busybox:1.36 --container=dbg -- sleep 1d
 $ kubectl get pod cfg -o jsonpath={.spec.ephemeralContainers[*].name}
 > dbg
@@ -996,8 +999,8 @@ $ kubectl exec sidecar -c app -- sh -c 'cat /config/app.conf; ls /data'
 $ kubectl exec sidecar -c app -- touch /config/x
 ? 1
 > Read-only file system
-$ kubectl get pod crash
-> CrashLoopBackOff|Error
+$ kubectl wait --for=jsonpath='{.status.containerStatuses[0].state.waiting.reason}'=CrashLoopBackOff pod/crash --timeout=60s
+> condition met
 $ kubectl logs crash --previous
 > cannot start
 $ kubectl get pod oom -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}{.status.containerStatuses[0].state.terminated.reason}'
@@ -1026,9 +1029,13 @@ $ kubectl replace --force -f replace-pod.yaml
 > replaced
 $ kubectl delete -f multi.yaml --wait=false
 > deleted
-$ kubectl create -f broken.yaml
+$ kubectl create -f broken2.yaml
 ? 1
 > unknown field "spec.containers\[0\].imagee"
-$ kubectl apply -f broken.yaml --validate=false
+$ kubectl apply -f broken2.yaml --validate=false
 ? 1
 > spec.containers\[0\].image: Required value
+$ kubectl get nodes -w
+! 500
+? 130
+> kubedrill-worker2

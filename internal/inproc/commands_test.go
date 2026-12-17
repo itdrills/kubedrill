@@ -33,6 +33,7 @@ type command struct {
 	match       []*regexp.Regexp
 	unsupported string
 	wait        time.Duration
+	interrupt   time.Duration
 }
 
 func loadCommands(t *testing.T) []command {
@@ -74,6 +75,12 @@ func loadCommands(t *testing.T) []command {
 			}
 		case ">":
 			c.match = append(c.match, regexp.MustCompile("(?m)"+rest))
+		case "!": // press Ctrl+C after this time in milliseconds
+			ms, err := strconv.Atoi(rest)
+			if err != nil {
+				t.Fatalf("commands.txt:%d: %v", i+1, err)
+			}
+			c.interrupt = time.Duration(ms) * time.Millisecond
 		case "~":
 			c.unsupported = rest
 		default:
@@ -161,6 +168,9 @@ func setupDir(t *testing.T) string {
 // group and fails when a command marked as supported does not behave, or when
 // a command marked as unsupported starts to work.
 func TestKubectlCommands(t *testing.T) {
+	if raceEnabled {
+		t.Skip("kubectl itself has data races (drain) and logs a note in race builds")
+	}
 	docPath, _ := filepath.Abs(coverageDoc)
 	cmds := loadCommands(t)
 	type result struct {
@@ -186,7 +196,11 @@ func TestKubectlCommands(t *testing.T) {
 					in, _ = os.ReadFile(filepath.Join(dir, file))
 				}
 				args := words(line)[1:]
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				limit := 20 * time.Second
+				if c.interrupt > 0 {
+					limit = c.interrupt
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), limit)
 				var buf bytes.Buffer
 				start := time.Now()
 				code := run(ctx, args, bytes.NewReader(in), &buf)

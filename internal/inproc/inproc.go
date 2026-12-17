@@ -178,11 +178,12 @@ func fatal(msg string, code int) {
 }
 
 // logWriter sends kubectl's log (-v) to the error output of the command and
-// drops messages of the simulated server's connection handling.
+// drops messages of the simulated server's connection handling and the note
+// that client-go logs in race builds.
 type logWriter struct{}
 
 func (logWriter) Write(b []byte) (int, error) {
-	if r := currentRun(); r != nil && !bytes.Contains(b, []byte(" conn.go:")) {
+	if r := currentRun(); r != nil && !bytes.Contains(b, []byte(" conn.go:")) && !bytes.Contains(b, []byte(" withrace.go:")) {
 		_, _ = r.err.Write(b)
 	}
 	return len(b), nil
@@ -216,6 +217,9 @@ var streaming = []string{"exec", "attach", "cp", "debug", "run", "port-forward"}
 
 // Run executes a command and returns its exit code. Cancelling ctx ends the
 // command with the code Canceled.
+//
+// kubectl keeps state in package variables. Commands may therefore overlap
+// only in the WebAssembly build, where one thread runs all goroutines.
 func (k *Kubectl) Run(ctx context.Context, c Command) int {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

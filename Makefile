@@ -16,6 +16,7 @@ build: ## Build bin/kubedrill for the current platform
 
 test: ## Run unit and API tests (with the race detector)
 	$(GO) test -race -count=1 ./...
+	$(GO) test -count=1 -run TestKubectlCommands ./internal/inproc
 
 e2e: ## Run end-to-end tests with the real kubectl binary
 	$(GO) test -tags e2e -count=1 -v ./test/e2e/
