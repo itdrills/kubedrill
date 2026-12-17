@@ -2,6 +2,7 @@ package sim
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"sort"
@@ -43,9 +44,70 @@ func (c *Cluster) podName(kind, ns, workload, prefix string) string {
 	return prefix + c.suffix(5)
 }
 
+// blocked is an owner whose pods were rejected, for example by a quota.
+type blocked struct {
+	Since time.Time `json:"since"`
+	Last  time.Time `json:"last"`
+	Cause string    `json:"cause"`
+}
+
+// maxCreateDelay is the longest pause of the controllers' work queue.
+const maxCreateDelay = 1000 * time.Second
+
+func (b *blocked) retryAt() time.Time {
+	return b.Last.Add(min(max(b.Last.Sub(b.Since), time.Second), maxCreateDelay))
+}
+
+// blockers changes whenever another attempt may have a different result. A
+// real controller would wait for its next try; here the fix works at once.
+func (c *Cluster) blockers(owner metav1.Object) string {
+	ns := owner.GetNamespace()
+	s := strconv.FormatInt(owner.GetGeneration(), 10)
+	if o, err := c.Store.Get(gvrNamespaces, "", ns); err == nil {
+		s += "/" + o.(*corev1.Namespace).ResourceVersion
+	}
+	for _, q := range listTyped[*corev1.ResourceQuota](c, gvrQuotas, ns) {
+		s += "/" + q.ResourceVersion
+	}
+	for _, l := range listTyped[*corev1.LimitRange](c, gvrLimitRanges, ns) {
+		s += "/" + l.ResourceVersion
+	}
+	for _, a := range listTyped[*corev1.ServiceAccount](c, gvrSAs, ns) {
+		s += "/" + a.Name
+	}
+	return s
+}
+
+// mayCreate tells whether it is time to try again after a rejected pod. The
+// pause doubles with every attempt.
+func (c *Cluster) mayCreate(owner metav1.Object) bool {
+	b := c.st.Blocked[string(owner.GetUID())]
+	return b == nil || !c.Clock.Now().Before(b.retryAt()) || b.Cause != c.blockers(owner)
+}
+
+func (c *Cluster) createResult(owner metav1.Object, err error) {
+	uid := string(owner.GetUID())
+	if err == nil {
+		delete(c.st.Blocked, uid)
+		return
+	}
+	now, cause := c.Clock.Now(), c.blockers(owner)
+	if c.st.Blocked == nil {
+		c.st.Blocked = map[string]*blocked{}
+	}
+	if b := c.st.Blocked[uid]; b != nil && b.Cause == cause {
+		b.Last = now
+		return
+	}
+	c.st.Blocked[uid] = &blocked{Since: now, Last: now, Cause: cause}
+}
+
 // newPod creates a pod from a template. Failures are reported as events like
 // the real controllers do.
 func (c *Cluster) newPod(owner metav1.Object, kind, component, name string, tmpl *corev1.PodTemplateSpec, mod func(*corev1.Pod)) (*corev1.Pod, error) {
+	if !c.mayCreate(owner) {
+		return nil, errors.New("waiting for the next attempt")
+	}
 	t := tmpl.DeepCopy()
 	ref := controllerRef(kind, owner.GetName(), string(owner.GetUID()))
 	if kind == "Job" {
@@ -60,7 +122,9 @@ func (c *Cluster) newPod(owner metav1.Object, kind, component, name string, tmpl
 		mod(pod)
 	}
 	obj := owner.(runtime.Object)
-	if _, err := c.create(res("pods"), pod, false); err != nil {
+	_, err := c.create(res("pods"), pod, false)
+	c.createResult(owner, err)
+	if err != nil {
 		msg := "Error creating: " + err.Error()
 		if kind == "StatefulSet" {
 			msg = fmt.Sprintf("create Pod %s in StatefulSet %s failed error: %s", name, owner.GetName(), err)

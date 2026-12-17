@@ -3,6 +3,8 @@ package inproc
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -193,5 +195,39 @@ spec: {containers: [{name: c, image: busybox, command: ["false"]}]}
 	n, _ := strconv.Atoi(strings.Split(out, ":")[0])
 	if n < 8 || !strings.HasSuffix(out, ":plain") {
 		t.Errorf("a pod that crashed for an hour: %s restarts", out)
+	}
+}
+
+// kubectl checks manifests with types it does not find in OpenAPI v3 against
+// v2: removed API versions and lists.
+func TestUnknownVersionsAndLists(t *testing.T) {
+	dir := setupDir(t)
+	c := newCluster(t, "")
+	write := func(name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("old.yaml", "apiVersion: networking.k8s.io/v1beta1\nkind: Ingress\nmetadata: {name: old}\nspec: {}\n")
+	for _, verb := range []string{"apply", "create"} {
+		code, out := c.run(verb + " -f old.yaml")
+		if code != 1 || !strings.Contains(out, `no matches for kind "Ingress" in version "networking.k8s.io/v1beta1"`) {
+			t.Errorf("%s: %d %s", verb, code, out)
+		}
+	}
+	write("list.yaml", `apiVersion: v1
+kind: List
+items:
+- apiVersion: v1
+  kind: ConfigMap
+  metadata: {name: a}
+- apiVersion: v1
+  kind: ConfigMap
+  metadata: {name: b}
+`)
+	c.must("apply -f list.yaml")
+	if out := c.must("get cm a b -o name"); out != "configmap/a\nconfigmap/b\n" {
+		t.Errorf("list: %s", out)
 	}
 }

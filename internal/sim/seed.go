@@ -331,16 +331,25 @@ func (c *Cluster) settle(clock *FakeClock, until time.Time, budget int) {
 	}
 }
 
-// nextWake is the next time at which a waiting container does something.
+// nextWake is the next time at which a container or controller does something.
 func (c *Cluster) nextWake(now time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var next time.Time
 	for _, rt := range c.st.Pods {
 		for _, ct := range rt.Containers {
-			if ct.NextAt.After(now) && (next.IsZero() || ct.NextAt.Before(next)) {
-				next = ct.NextAt
+			at := ct.NextAt
+			if ct.Phase == cRunning && !ct.Plan.LongRunning {
+				at = ct.StartedAt.Add(ct.Plan.RunFor)
 			}
+			if at.After(now) && (next.IsZero() || at.Before(next)) {
+				next = at
+			}
+		}
+	}
+	for _, b := range c.st.Blocked {
+		if at := b.retryAt(); at.After(now) && (next.IsZero() || at.Before(next)) {
+			next = at
 		}
 	}
 	return next

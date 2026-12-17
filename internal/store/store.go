@@ -7,6 +7,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -375,6 +376,9 @@ func (s *Store) Restore(snap *Snapshot) error {
 }
 
 func equalJSON(a, b runtime.Object) bool {
+	if reflect.DeepEqual(a, b) {
+		return true // by far the most frequent case, and much cheaper
+	}
 	ab, err1 := json.Marshal(a)
 	bb, err2 := json.Marshal(b)
 	return err1 == nil && err2 == nil && string(ab) == string(bb)

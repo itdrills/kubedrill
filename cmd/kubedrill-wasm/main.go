@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/kubectl/pkg/describe"
 
 	"github.com/itdrills/kubedrill/internal/api"
 	"github.com/itdrills/kubedrill/internal/inproc"
@@ -40,6 +41,7 @@ func main() {
 		panic(err)
 	}
 	a.kubectl = k
+	describe.Now = a.cluster.Clock.Now // only in the patched kubectl (see wasm/patches)
 	js.Global().Call("kubedrillReady", map[string]any{
 		"run":      js.FuncOf(a.run),
 		"seed":     promise(a.seed),

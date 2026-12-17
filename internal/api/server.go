@@ -106,6 +106,8 @@ func (s *Server) serveMeta(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.apiGroupList())
 	case strings.HasPrefix(p, "/openapi/v3"):
 		s.serveOpenAPIV3(w, r)
+	case p == "/openapi/v2":
+		serveOpenAPIV2(w)
 	case p == "/api/v1" || p == "/api/v1/":
 		writeJSON(w, http.StatusOK, s.resourceList(schema.GroupVersion{Version: "v1"}))
 	case strings.HasPrefix(p, "/apis/"):

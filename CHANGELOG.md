@@ -22,6 +22,17 @@
 - A list of 484 kubectl commands is checked against the simulator with every test run:
   [docs/kubectl-coverage.md](docs/kubectl-coverage.md).
 
+### Fixed
+
+- Pods rejected by a quota are retried with a growing pause, at once after a change of the quota
+  or the workload. Before, every second added an event.
+- Automatic cluster IPs skip addresses that are in use; a Service could get the one of `kube-dns`.
+- Output that a container writes after a `sleep` appears in the log at that time, not at the start.
+- Containers that end by themselves restart while a starting state is built, so restart counts
+  match the age of the pod.
+- Browser: `describe` and `events` show the age of events in simulated time.
+- Manifests with a removed API version get the real message of kubectl, and `kind: List` can be applied.
+
 ### Upgrading from v0.1.0
 
 - The saved cluster in `~/.kubedrill/state.json` is kept. Objects that belong to a new

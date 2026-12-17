@@ -45,9 +45,10 @@ type process struct {
 	args  []string          // $0 $1 ...
 	cwd   string
 	start time.Time
-	off   time.Duration // simulated time spent so far
-	main  bool          // the container's main process
-	last  int           // $?
+	off   time.Duration  // simulated time spent so far
+	tick  *time.Duration // time of the latest command, shared with subshells
+	main  bool           // the container's main process
+	last  int            // $?
 	steps int
 
 	// results of a main process
@@ -901,6 +902,7 @@ func (p *process) run(n *node, std stdio) int {
 	if p.stopped() {
 		return p.last
 	}
+	*p.tick = p.off
 	if p.steps++; p.steps > maxSteps || p.off > horizon {
 		if p.main {
 			p.endless = true

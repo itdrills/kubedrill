@@ -1673,7 +1673,7 @@ func containerEnv(pod *corev1.Pod, spec *corev1.Container, env map[string]string
 }
 
 func (c *Cluster) newProcess(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *corev1.Container, env map[string]string, tty bool) *process {
-	p := &process{c: c, pod: pod, rt: rt, ct: ct, spec: spec, v: c.containerView(pod, rt, ct, spec), vars: map[string]string{}, cwd: "/", start: c.Clock.Now(), args: []string{"sh"}}
+	p := &process{c: c, pod: pod, rt: rt, ct: ct, spec: spec, v: c.containerView(pod, rt, ct, spec), vars: map[string]string{}, cwd: "/", start: c.Clock.Now(), tick: new(time.Duration), args: []string{"sh"}}
 	p.env = containerEnv(pod, spec, env, tty)
 	if spec.WorkingDir != "" {
 		p.cwd = spec.WorkingDir
@@ -1724,7 +1724,7 @@ func (w *lineWriter) add(l string) {
 		w.p.endless = true
 		return
 	}
-	*w.out = append(*w.out, logLine{At: w.p.now(), Text: l})
+	*w.out = append(*w.out, logLine{At: w.p.start.Add(max(w.p.off, *w.p.tick)), Text: l})
 }
 
 func (w *lineWriter) flush() {

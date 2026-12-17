@@ -146,3 +146,12 @@ func (s *Server) serveOpenAPIV3(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(doc.json())
 }
+
+// serveOpenAPIV2 answers with a document without types. kubectl asks for it
+// when v3 does not know a type (a removed API version, or kind List) and then
+// leaves the check to the server, as with a type missing in a real document.
+func serveOpenAPIV2(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/com.github.proto-openapi.spec.v2.v1.0+protobuf")
+	// openapi.v2.Document{Swagger: "2.0"}
+	_, _ = w.Write([]byte("\x0a\x032.0"))
+}

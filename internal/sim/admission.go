@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -551,6 +552,10 @@ func (c *Cluster) nodePortUsed(svc *corev1.Service, port int32, proto corev1.Pro
 	return false
 }
 
+func (c *Cluster) clusterIPUsed(ip string) bool {
+	return slices.ContainsFunc(listTyped[*corev1.Service](c, gvrServices, ""), func(s *corev1.Service) bool { return s.Spec.ClusterIP == ip })
+}
+
 // keepAllocated carries cluster IP and node ports over when an update leaves
 // them out, as "kubectl replace" does.
 func keepAllocated(svc, old *corev1.Service) {
@@ -574,9 +579,11 @@ func (c *Cluster) allocate(res *registry.Resource, obj runtime.Object) {
 	}
 	if svc.Spec.Type != corev1.ServiceTypeExternalName {
 		if svc.Spec.ClusterIP == "" {
-			n := c.st.NextSvcIP
-			c.st.NextSvcIP++
-			svc.Spec.ClusterIP = fmt.Sprintf("10.96.%d.%d", n/250, n%250+1)
+			for svc.Spec.ClusterIP == "" || c.clusterIPUsed(svc.Spec.ClusterIP) {
+				n := c.st.NextSvcIP
+				c.st.NextSvcIP++
+				svc.Spec.ClusterIP = fmt.Sprintf("10.96.%d.%d", n/250, n%250+1)
+			}
 			c.setAuto("Service", svc, "clusterIP")
 		}
 		svc.Spec.ClusterIPs = []string{svc.Spec.ClusterIP}

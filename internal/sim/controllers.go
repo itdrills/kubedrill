@@ -517,7 +517,7 @@ func (c *Cluster) syncReplicas(o runtime.Object, m metav1.Object, kind string, n
 	diff := len(active) - n
 	switch {
 	case diff < 0:
-		for i := 0; i < -diff; i++ {
+		for i := 0; i < -diff && c.mayCreate(m); i++ {
 			tmpl := template.DeepCopy()
 			ref := controllerRef(kind, m.GetName(), string(m.GetUID()))
 			if kind == "ReplicationController" {
@@ -531,7 +531,9 @@ func (c *Cluster) syncReplicas(o runtime.Object, m metav1.Object, kind string, n
 				},
 				Spec: tmpl.Spec,
 			}
-			if _, err := c.create(res("pods"), pod, false); err != nil {
+			_, err := c.create(res("pods"), pod, false)
+			c.createResult(m, err)
+			if err != nil {
 				c.recordEvent(o, kind, corev1.EventTypeWarning, "FailedCreate", "Error creating: "+err.Error(), controller, "")
 				break
 			}

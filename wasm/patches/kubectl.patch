@@ -1,3 +1,73 @@
+diff --git a/pkg/cmd/events/event_printer.go b/pkg/cmd/events/event_printer.go
+index b47e940..538a990 100644
+--- a/pkg/cmd/events/event_printer.go
++++ b/pkg/cmd/events/event_printer.go
+@@ -20,13 +20,14 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"strings"
+-	"time"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/runtime"
+ 	"k8s.io/apimachinery/pkg/util/duration"
+ 	"k8s.io/cli-runtime/pkg/printers"
++
++	"k8s.io/kubectl/pkg/describe"
+ )
+ 
+ // EventPrinter stores required fields to be used for
+@@ -105,7 +106,7 @@ func translateMicroTimestampSince(timestamp metav1.MicroTime) string {
+ 		return "<unknown>"
+ 	}
+ 
+-	return duration.HumanDuration(time.Since(timestamp.Time))
++	return duration.HumanDuration(describe.Now().Sub(timestamp.Time))
+ }
+ 
+ // translateTimestampSince returns the elapsed time since timestamp in
+@@ -115,7 +116,7 @@ func translateTimestampSince(timestamp metav1.Time) string {
+ 		return "<unknown>"
+ 	}
+ 
+-	return duration.HumanDuration(time.Since(timestamp.Time))
++	return duration.HumanDuration(describe.Now().Sub(timestamp.Time))
+ }
+ 
+ func NewEventPrinter(noHeader, allNamespaces bool) *EventPrinter {
+diff --git a/pkg/describe/describe.go b/pkg/describe/describe.go
+index 761771d..d15b35b 100644
+--- a/pkg/describe/describe.go
++++ b/pkg/describe/describe.go
+@@ -5232,6 +5232,9 @@ func shorten(s string, maxLength int) string {
+ 	return s
+ }
+ 
++// Now is the time of the cluster; the simulated clock runs faster than the real one.
++var Now = time.Now
++
+ // translateMicroTimestampSince returns the elapsed time since timestamp in
+ // human-readable approximation.
+ func translateMicroTimestampSince(timestamp metav1.MicroTime) string {
+@@ -5239,7 +5242,7 @@ func translateMicroTimestampSince(timestamp metav1.MicroTime) string {
+ 		return "<unknown>"
+ 	}
+ 
+-	return duration.HumanDuration(time.Since(timestamp.Time))
++	return duration.HumanDuration(Now().Sub(timestamp.Time))
+ }
+ 
+ // translateTimestampSince returns the elapsed time since timestamp in
+@@ -5249,7 +5252,7 @@ func translateTimestampSince(timestamp metav1.Time) string {
+ 		return "<unknown>"
+ 	}
+ 
+-	return duration.HumanDuration(time.Since(timestamp.Time))
++	return duration.HumanDuration(Now().Sub(timestamp.Time))
+ }
+ 
+ // Pass ports=nil for all ports.
 diff --git a/pkg/cmd/plugin.go b/pkg/cmd/plugin.go
 index 360fd95..469574a 100644
 --- a/pkg/cmd/plugin.go

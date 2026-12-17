@@ -39,6 +39,7 @@ type State struct {
 	NextPort   int32                `json:"nextNodePort"`
 	EventIndex map[string]string    `json:"eventIndex"`
 	Scheduled  map[string]time.Time `json:"lastSchedAttempt"`
+	Blocked    map[string]*blocked  `json:"blockedOwners,omitempty"` // UID of the owner
 	Extra      map[string]string    `json:"extra,omitempty"`
 	// Auto remembers which fields were filled in by the cluster rather than
 	// by the user, e.g. "Service/default/web#clusterIP" (see Canonical).
