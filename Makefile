@@ -1,12 +1,12 @@
 # KubeDrill – developer tasks. Run `make help` for an overview.
 BINARY      ?= kubedrill
-VERSION     ?= 0.1.0
+VERSION     ?= 0.2.0
 LDFLAGS     := -s -w -X main.version=$(VERSION)
 PLATFORMS   ?= darwin/arm64 darwin/amd64 linux/amd64 linux/arm64
 K8S_VERSION ?= v1.37.2
 GO          ?= go
 
-.PHONY: help build test e2e lint fmt vet package snapshot brew-formula brew-local-install brew-uninstall smoke-test clean openapi wasm test-wasm
+.PHONY: help build test e2e lint fmt vet package snapshot brew-formula brew-local-install brew-uninstall smoke-test clean openapi wasm test-wasm package-web
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
@@ -40,6 +40,9 @@ wasm: ## Build dist/kubedrill.wasm (kubectl + simulator for the browser)
 test-wasm: wasm ## Run the browser package tests under Node
 	node --test web/test/*.test.mjs
 
+package-web: ## Build and pack the browser module into build/
+	./scripts/package-web.sh "$(VERSION)"
+
 package: ## Cross-compile release tarballs + checksums into dist/
 	./scripts/package.sh "$(VERSION)" "$(PLATFORMS)"
 
@@ -62,5 +65,6 @@ smoke-test: ## Smoke test kubedrill in an isolated sandbox (SMOKE_BINARY=path op
 openapi: ## Refresh the embedded upstream OpenAPI v3 documents
 	./scripts/update-openapi.sh "$(K8S_VERSION)"
 
-clean: ## Remove build artifacts (bin/ and dist/)
-	rm -rf ./bin ./dist
+clean: ## Remove build artifacts (bin/, build/ and dist/)
+	@chmod -R u+w ./build ./dist 2>/dev/null || true
+	rm -rf ./bin ./build ./dist

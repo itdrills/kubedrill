@@ -10,6 +10,8 @@ before:
   hooks:
     - go mod tidy
     - go test ./...
+    # browser module; not below dist/, which GoReleaser manages itself
+    - ./scripts/package-web.sh {{ .Version }}
 
 builds:
   - id: kubedrill
@@ -33,6 +35,8 @@ archives:
 
 checksum:
   name_template: checksums.txt
+  extra_files:
+    - glob: ./build/kubedrill_{{ .Version }}_web.tar.gz
 
 # Linux packages. The apt and dnf repositories on GitHub Pages are built from
 # these files by scripts/publish-repos.sh (see release.yml).
@@ -106,6 +110,10 @@ release:
   github:
     owner: itdrills
     name: kubedrill
+  extra_files:
+    - glob: ./build/kubedrill_{{ .Version }}_web.tar.gz
+  header: |
+    What is new and what changed: [CHANGELOG.md](https://github.com/itdrills/kubedrill/blob/{{ .Tag }}/CHANGELOG.md)
   footer: |
     ## Install
 
@@ -113,6 +121,8 @@ release:
     brew install itdrills/tap/kubedrill          # macOS
     ```
     apt (Debian/Ubuntu) and dnf (Fedora/RHEL): see https://itdrills.github.io/kubedrill/
+
+    `kubedrill_{{ .Version }}_web.tar.gz` is the [browser module](https://github.com/itdrills/kubedrill/blob/{{ .Tag }}/docs/browser.md).
 
 changelog:
   use: github

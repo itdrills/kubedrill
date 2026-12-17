@@ -1,5 +1,8 @@
 /bin/
+/build/
 /dist/
+/kubedrill
+/kubedrill-wasm
 *.test
 *.out
 .DS_Store
