@@ -784,3 +784,251 @@ $ kubectl create -f pod.yaml --validate=false --dry-run=client -o json
 > "kind": "Pod"
 $ kubectl get mutatingwebhookconfigurations
 > No resources found
+
+## Second round of exam tasks
+$ kubectl create ns exam
+$ kubectl config set-context --current --namespace=exam
+$ kubectl run nginx --image=nginx:1.27 --labels=app=web,tier=front --env=MODE=dev --port=80
+> pod/nginx created
+$ kubectl run tmp --image=busybox:1.36 --restart=Never --dry-run=client -o yaml -- sh -c 'echo hi; sleep 5'
+> restartPolicy: Never
+$ kubectl wait pod/nginx --for=condition=Ready --timeout=60s
+> condition met
+$ kubectl run tmp --image=busybox:1.36 --restart=Never --rm -i -- wget -qO- nginx
+? 1
+> bad address
+$ kubectl expose pod nginx --name=web --port=8080 --target-port=80
+> service/web exposed
+$ kubectl run tmp2 --image=busybox:1.36 --restart=Never --rm -i -- wget -qO- -T 2 web:8080
+> Welcome to nginx
+$ kubectl run dns --image=busybox:1.36 --restart=Never --rm -i -- nslookup web.exam.svc.cluster.local
+> Address: +10\.
+$ kubectl get po nginx -o jsonpath='{.status.podIP}{"\n"}'
+> ^10\.244\.
+$ kubectl get po -l 'tier in (front,back),app!=db' --no-headers
+> nginx
+$ kubectl label po nginx tier-
+> unlabeled
+$ kubectl annotate po nginx note='first one' --overwrite
+> annotated
+$ kubectl get po nginx -o go-template='{{range .spec.containers}}{{.image}}{{end}}'
+> nginx:1.27
+$ kubectl exec nginx -- sh -c 'echo $MODE > /tmp/mode; cat /tmp/mode'
+> ^dev
+$ kubectl exec nginx -- ls /usr/share/nginx/html
+> index.html
+$ kubectl exec nginx -- nope
+? 1
+> executable file not found
+$ kubectl exec nginx -c other -- ls
+? 1
+> container other is not valid for pod nginx
+$ kubectl create deploy front --image=nginx:1.26 --replicas=4 --port=80
+> created
+$ kubectl set resources deploy front --requests=cpu=50m,memory=64Mi --limits=memory=128Mi
+> resource requirements updated
+$ kubectl set env deploy/front COLOR=blue
+> env updated
+$ kubectl set env deploy/front --list
+> COLOR=blue
+$ kubectl rollout status deploy front
+> successfully rolled out
+$ kubectl set image deploy front '*=nginx:doesnotexist'
+> image updated
+$ kubectl rollout status deploy front --timeout=5s
+? 1
+> timed out waiting
+$ kubectl get po -l app=front
+> ImagePullBackOff|ErrImagePull
+$ kubectl rollout undo deploy front --to-revision=3
+> rolled back
+$ kubectl rollout status deploy front
+> successfully rolled out
+$ kubectl get rs -l app=front --sort-by=.metadata.creationTimestamp
+> front-
+$ kubectl patch deploy front --type=json -p '[{"op":"replace","path":"/spec/strategy","value":{"type":"Recreate"}}]'
+> patched
+$ kubectl get deploy front -o jsonpath='{.spec.strategy.type}'
+> ^Recreate$
+$ kubectl autoscale deploy front --min=2 --max=6 --cpu=80%
+> autoscaled
+$ kubectl delete hpa front
+> deleted
+$ kubectl scale deploy front --replicas=0 --current-replicas=9
+? 1
+> Expected replicas to be 9
+$ kubectl scale deploy front --replicas=0
+> scaled
+$ kubectl get deploy front
+> 0/0
+$ kubectl create job pi --image=perl:5.34.0 -- perl -Mbignum=bpi -wle 'print bpi(20)'
+> created
+$ kubectl wait --for=condition=complete job/pi --timeout=120s
+> condition met
+$ kubectl logs job/pi
+> 3\.14159
+$ kubectl create cronjob tick --image=busybox:1.36 --schedule='*/1 * * * *' -- date
+> created
+$ kubectl patch cronjob tick -p '{"spec":{"suspend":true}}'
+> patched
+$ kubectl get cj tick -o jsonpath='{.spec.suspend}'
+> true
+$ kubectl create job manual --from=cronjob/tick
+> created
+$ kubectl create secret docker-registry regcred --docker-server=reg.example.com --docker-username=u --docker-password=p
+> created
+$ kubectl patch sa default -p '{"imagePullSecrets":[{"name":"regcred"}]}'
+> patched
+$ kubectl run withsecret --image=nginx -o jsonpath='{.spec.imagePullSecrets[0].name}'
+> regcred
+$ kubectl create secret generic multi --from-file=tls.key --from-file=cert=tls.crt
+> created
+$ kubectl get secret multi -o go-template='{{index .data "cert" | base64decode}}'
+> BEGIN CERTIFICATE
+$ kubectl create clusterrole nodes-ro --verb=get,list,watch --resource=nodes
+> created
+$ kubectl create sa scout
+> created
+$ kubectl create clusterrolebinding scout-nodes --clusterrole=nodes-ro --serviceaccount=exam:scout
+> created
+$ kubectl auth can-i list nodes --as=system:serviceaccount:exam:scout
+> yes
+$ kubectl auth can-i delete nodes --as=system:serviceaccount:exam:scout -q
+? 1
+$ kubectl create role x --verb=get --resource=pods/log,deployments.apps --resource-name=a
+> created
+$ kubectl get role x -o yaml
+> pods/log
+$ kubectl create role x --verb=get --resource=nothing
+? 1
+> doesn't have a resource type "nothing"
+$ kubectl create token scout --duration=1h --audience=vault
+> ^ey
+$ kubectl get events --field-selector type=Warning
+> Failed
+$ kubectl get events --for=pod/nginx
+? 1
+> unknown flag: --for
+$ kubectl events --for=pod/nginx
+> Scheduled
+$ kubectl events --types=Warning
+> Failed
+$ kubectl describe po nginx
+> Successfully assigned exam/nginx to
+$ kubectl get po nginx -o custom-columns=N:.metadata.name,NODE:.spec.nodeName --no-headers
+> nginx +kubedrill-worker
+$ kubectl taint nodes kubedrill-worker maint=true:NoExecute
+> tainted
+$ kubectl get po -o wide
+> kubedrill-worker2
+$ kubectl taint nodes kubedrill-worker maint=true:NoExecute-
+> untainted
+$ kubectl drain kubedrill-worker2
+? 1
+> cannot delete
+$ kubectl drain kubedrill-worker2 --ignore-daemonsets --force --delete-emptydir-data
+> drained
+$ kubectl get no kubedrill-worker2
+> Ready,SchedulingDisabled
+$ kubectl uncordon kubedrill-worker2
+> uncordoned
+$ kubectl get no -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.nodeInfo.kubeletVersion}{"\n"}{end}'
+> v1.37.2
+$ kubectl get no -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}'
+> 172\.18\.0\.2
+$ kubectl get po -A --field-selector spec.nodeName=kubedrill-control-plane
+> etcd
+$ kubectl explain pod.spec.containers.securityContext.capabilities
+> FIELDS:
+$ kubectl create ingress web --rule='shop.example.com/api*=web:8080,tls=shop-tls' --class=nginx
+> created
+$ kubectl describe ing web
+> shop-tls terminates shop.example.com
+$ kubectl create pdb web --selector=app=web --min-available=1
+> created
+$ kubectl create quota q --hard=pods=0
+> created
+$ kubectl run toomany --image=nginx
+? 1
+> exceeded quota: q
+$ kubectl create priorityclass high --value=1000 --description=important
+> created
+$ kubectl get pc high
+> 1000
+$ kubectl delete po nginx --now
+? 1
+> "nginx" not found
+$ kubectl get po nginx -o yaml
+? 1
+> not found
+$ kubectl api-resources --namespaced=false --verbs=list -o name
+> clusterroles.rbac.authorization.k8s.io
+$ kubectl label ns exam pod-security.kubernetes.io/enforce=restricted
+> labeled
+$ kubectl delete quota q
+> deleted
+$ kubectl run bad --image=nginx --privileged
+? 1
+> violates PodSecurity "restricted:latest"
+$ kubectl get all
+> deployment.apps/front
+$ kubectl delete ns exam
+> deleted
+$ kubectl get ns exam
+? 1
+> not found
+
+## Manifests with exam topics
+$ kubectl apply -f multi.yaml
+> networkpolicy.networking.k8s.io/deny-all created
+$ kubectl wait --for=condition=Ready pod/sidecar --timeout=90s
+> condition met
+$ kubectl logs sidecar -c tail
+> tick
+$ kubectl logs sidecar --all-containers --tail=2 --prefix
+> \[pod/sidecar/tail\]
+$ kubectl get pod sidecar -o jsonpath='{.status.initContainerStatuses[0].state.terminated.reason}'
+> Completed
+$ kubectl get pvc data
+> Bound +manual-pv
+$ kubectl exec sidecar -c app -- sh -c 'cat /config/app.conf; ls /data'
+> mode=prod
+$ kubectl exec sidecar -c app -- touch /config/x
+? 1
+> Read-only file system
+$ kubectl get pod crash
+> CrashLoopBackOff|Error
+$ kubectl logs crash --previous
+> cannot start
+$ kubectl get pod oom -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}{.status.containerStatuses[0].state.terminated.reason}'
+> OOMKilled
+$ kubectl get pod greedy -o jsonpath='{.status.phase}'
+> Pending
+$ kubectl describe pod greedy
+> Insufficient cpu
+$ kubectl describe pod nomap
+> configmap "missing" not found
+$ kubectl get pod unready
+> 0/1 +Running
+$ kubectl get endpoints unready
+> unready +<none>|unready + +\d
+$ kubectl describe pod unready
+> Readiness probe failed
+$ kubectl exec sidecar -c app -- wget -qO- -T 2 blocked
+? 1
+> timed out
+$ kubectl apply -f multi.yaml
+> persistentvolumeclaim/data unchanged
+$ kubectl replace -f replace-pod.yaml
+? 1
+> pod updates may not change fields other than
+$ kubectl replace --force -f replace-pod.yaml
+> replaced
+$ kubectl delete -f multi.yaml --wait=false
+> deleted
+$ kubectl create -f broken.yaml
+? 1
+> unknown field "spec.containers\[0\].imagee"
+$ kubectl apply -f broken.yaml --validate=false
+? 1
+> spec.containers\[0\].image: Required value
