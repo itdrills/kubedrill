@@ -637,6 +637,7 @@ $ kubectl get nodes -L disktype
 > ssd
 $ kubectl top nodes
 > CPU\(cores\)
+% 1500
 $ kubectl top pods
 > web-
 $ kubectl top pod -A --sort-by=memory --containers
@@ -692,7 +693,7 @@ $ kubectl config rename-context kubedrill prod
 > renamed
 $ kubectl --context=nope get pods
 ? 1
-> context "nope" does not exist
+> context was not found for specified context: nope
 
 ## Custom resources
 $ kubectl apply -f crd.yaml
@@ -724,7 +725,7 @@ $ kubectl delete crd backups.ops.example.com
 > deleted
 $ kubectl get backups
 ? 1
-> the server doesn't have a resource type "backups"
+> Unable to list "ops.example.com/v1, Resource=backups"
 
 ## Namespaces, events, kustomize and more
 $ kubectl create ns a

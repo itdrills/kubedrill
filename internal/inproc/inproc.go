@@ -33,6 +33,7 @@ import (
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 
 	"github.com/itdrills/kubedrill/internal/api"
+	"github.com/itdrills/kubedrill/internal/brand"
 	"github.com/itdrills/kubedrill/internal/sim"
 )
 
@@ -79,10 +80,10 @@ func (k *Kubectl) Kubeconfig() ([]byte, error) {
 		return nil, err
 	}
 	cfg := clientcmdapi.NewConfig()
-	cfg.Clusters["kubernetes"] = &clientcmdapi.Cluster{Server: k.Server, CertificateAuthorityData: []byte(ca)}
+	cfg.Clusters[brand.ContextName] = &clientcmdapi.Cluster{Server: k.Server, CertificateAuthorityData: []byte(ca)}
 	cfg.AuthInfos["kubernetes-admin"] = &clientcmdapi.AuthInfo{ClientCertificateData: []byte(cert), ClientKeyData: []byte(key)}
-	cfg.Contexts["kubernetes-admin@kubernetes"] = &clientcmdapi.Context{Cluster: "kubernetes", AuthInfo: "kubernetes-admin"}
-	cfg.CurrentContext = "kubernetes-admin@kubernetes"
+	cfg.Contexts[brand.ContextName] = &clientcmdapi.Context{Cluster: brand.ContextName, AuthInfo: "kubernetes-admin"}
+	cfg.CurrentContext = brand.ContextName
 	return clientcmd.Write(*cfg)
 }
 
@@ -141,6 +142,7 @@ func installFatal() {
 		fs := flag.NewFlagSet("klog", flag.ContinueOnError)
 		klog.InitFlags(fs)
 		_ = fs.Set("stderrthreshold", "FATAL")
+		_ = fs.Set("one_output", "true")
 		klog.SetOutput(logWriter{})
 		klog.OsExit = func(code int) { fatal("", code) }
 		cmdutil.BehaviorOnFatal(fatal)

@@ -15,6 +15,9 @@ import (
 // kubeconfig to $KUBECONFIG.
 func startCluster(t *testing.T) func(ctx context.Context, args []string, in io.Reader, out io.Writer) int {
 	c := sim.New(sim.Options{Clock: sim.NewRealClock(20)})
+	if err := c.Seed(nil, sim.SeedOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	k, err := New(&api.Server{Cluster: c})
 	if err != nil {
 		t.Fatal(err)

@@ -2,6 +2,7 @@ package sim
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 
@@ -61,6 +62,19 @@ func (c *Cluster) setDefaults(res *registry.Resource, obj runtime.Object) {
 			o.Spec.ProgressDeadlineSeconds = ptr.To[int32](600)
 		}
 		defaultPodSpec(&o.Spec.Template.Spec)
+	case *corev1.ReplicationController:
+		if o.Spec.Replicas == nil {
+			o.Spec.Replicas = ptr.To[int32](1)
+		}
+		if o.Spec.Template != nil {
+			defaultPodSpec(&o.Spec.Template.Spec)
+			if len(o.Spec.Selector) == 0 {
+				o.Spec.Selector = maps.Clone(o.Spec.Template.Labels)
+			}
+			if len(o.Labels) == 0 {
+				o.Labels = maps.Clone(o.Spec.Template.Labels)
+			}
+		}
 	case *appsv1.ReplicaSet:
 		if o.Spec.Replicas == nil {
 			o.Spec.Replicas = ptr.To[int32](1)
@@ -297,6 +311,13 @@ func (c *Cluster) validate(res *registry.Resource, obj, old runtime.Object) erro
 		if od, ok := old.(*appsv1.Deployment); ok && !reflect.DeepEqual(od.Spec.Selector, o.Spec.Selector) {
 			errs = append(errs, field.Invalid(field.NewPath("spec", "selector"), o.Spec.Selector, "field is immutable"))
 		}
+	case *corev1.ReplicationController:
+		if o.Spec.Template == nil {
+			errs = append(errs, field.Required(field.NewPath("spec", "template"), ""))
+			break
+		}
+		errs = append(errs, validateSelectorTemplate(&metav1.LabelSelector{MatchLabels: o.Spec.Selector}, o.Spec.Template.Labels)...)
+		errs = append(errs, validatePodSpec(&o.Spec.Template.Spec, field.NewPath("spec", "template", "spec"))...)
 	case *appsv1.ReplicaSet:
 		errs = append(errs, validateSelectorTemplate(o.Spec.Selector, o.Spec.Template.Labels)...)
 		errs = append(errs, validatePodSpec(&o.Spec.Template.Spec, field.NewPath("spec", "template", "spec"))...)
@@ -573,7 +594,7 @@ func (c *Cluster) allocate(res *registry.Resource, obj runtime.Object) {
 				}
 				p.NodePort = c.st.NextPort
 				c.st.NextPort++
-				c.setAuto("Service", svc, fmt.Sprintf("nodePort/%d", p.Port))
+				c.setAuto("Service", svc, fmt.Sprintf("nodePort/%d=%d", p.Port, p.NodePort))
 			}
 		}
 	} else {

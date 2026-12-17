@@ -335,7 +335,7 @@ func (c *Cluster) syncHPA(h *autoscalingv2.HorizontalPodAutoscaler, now time.Tim
 		replicas = &desired
 		store()
 		h.Status.LastScaleTime = &mnow
-		c.setAuto(ref.Kind, &metav1.ObjectMeta{Namespace: h.Namespace, Name: ref.Name}, "replicas")
+		c.setAuto(ref.Kind, &metav1.ObjectMeta{Namespace: h.Namespace, Name: ref.Name}, fmt.Sprintf("replicas=%d", desired))
 		c.recordEvent(h, "HorizontalPodAutoscaler", corev1.EventTypeNormal, "SuccessfulRescale", fmt.Sprintf("New size: %d; reason: %s", desired, reason), "horizontal-pod-autoscaler", "")
 		set(autoscalingv2.AbleToScale, true, "SucceededRescale", fmt.Sprintf("the HPA controller was able to update the target scale to %d", desired))
 	}

@@ -46,8 +46,19 @@ type State struct {
 	// PodNames holds fixed names for the next pods of a workload, keyed by
 	// "Kind/namespace/name" (set when seeding).
 	PodNames map[string][]string `json:"podNames,omitempty"`
+	// Derived holds the objects the cluster itself created, by UID.
+	Derived map[string]derived `json:"derived,omitempty"`
+	// Removed holds deleted objects of the installation (see Canonical).
+	Removed map[string]bool `json:"removed,omitempty"`
 	// Volumes is the content of persistent and host volumes.
 	Volumes map[string]*Files `json:"volumes,omitempty"`
+}
+
+// derived describes an object created by the cluster itself.
+type derived struct {
+	Hash string `json:"hash"`
+	// Controlled objects are created again by their controller.
+	Controlled bool `json:"controlled,omitempty"`
 }
 
 func newState() *State {
@@ -71,6 +82,8 @@ type Cluster struct {
 	warnings []string
 	// api answers requests pods send to the API server (see SetAPI).
 	api func(method, uri, token, body string) (int, []byte)
+	// byUser is set while an object is created for a client.
+	byUser bool
 }
 
 // Options configure a new cluster.
@@ -102,6 +115,7 @@ func New(opts Options) *Cluster {
 	c.mu.Lock()
 	c.bootstrap()
 	c.reconcile()
+	c.baseline()
 	c.mu.Unlock()
 	return c
 }
@@ -173,7 +187,9 @@ func (c *Cluster) Create(res *registry.Resource, obj runtime.Object, dryRun bool
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	obj = dropStatus(res, obj)
+	c.byUser = true
 	out, err := c.create(res, obj, dryRun)
+	c.byUser = false
 	if err == nil && !dryRun {
 		c.reconcile()
 		if fresh, gerr := c.get(res, out); gerr == nil {
@@ -236,8 +252,12 @@ func (c *Cluster) Delete(res *registry.Resource, ns, name string, propagation me
 	}
 	c.reconcile()
 	if left, err := c.Store.Get(res.GVR, ns, name); err == nil {
-		// Finalizers keep the object; the caller sees its deletionTimestamp.
-		return left, nil
+		a, _ := meta.Accessor(left)
+		b, _ := meta.Accessor(obj)
+		if a.GetUID() == b.GetUID() {
+			// Finalizers keep the object; the caller sees its deletionTimestamp.
+			return left, nil
+		}
 	}
 	return obj, nil
 }
@@ -435,6 +455,7 @@ func (c *Cluster) create(res *registry.Resource, obj runtime.Object, dryRun bool
 	}
 	if m.GetName() == "" && m.GetGenerateName() != "" {
 		m.SetName(m.GetGenerateName() + c.suffix(5))
+		c.setAuto(res.Kind, m, "name")
 	}
 	m.SetUID(c.newUID())
 	m.SetCreationTimestamp(c.now())
@@ -466,15 +487,23 @@ func (c *Cluster) create(res *registry.Resource, obj runtime.Object, dryRun bool
 	}
 	c.allocate(res, obj)
 	out, err := c.Store.Create(res.GVR, obj)
-	if err == nil && res.Kind == "CustomResourceDefinition" {
+	if err != nil {
+		return out, err
+	}
+	if res.Kind == "CustomResourceDefinition" {
 		c.loadCRDs()
 	}
-	return out, err
+	if c.byUser {
+		delete(c.st.Removed, objectKey(res, m.GetNamespace(), m.GetName()))
+	} else {
+		c.markDerived(res, out)
+	}
+	return out, nil
 }
 
 func hasGeneration(res *registry.Resource) bool {
 	switch res.Kind {
-	case "Deployment", "ReplicaSet", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod", "Ingress", "IngressClass", "NetworkPolicy",
+	case "Deployment", "ReplicaSet", "ReplicationController", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod", "Ingress", "IngressClass", "NetworkPolicy",
 		"PodDisruptionBudget", "PriorityClass", "CustomResourceDefinition", "MutatingWebhookConfiguration", "ValidatingWebhookConfiguration",
 		"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding":
 		return true
@@ -630,6 +659,7 @@ func (c *Cluster) delete(res *registry.Resource, obj runtime.Object, propagation
 	if _, err := c.Store.Delete(res.GVR, m.GetNamespace(), m.GetName()); err != nil {
 		return err
 	}
+	c.forgetDerived(res, m)
 	c.forgetAuto(res.Kind, m)
 	if res.Kind == "Pod" {
 		if pod, ok := obj.(*corev1.Pod); ok {

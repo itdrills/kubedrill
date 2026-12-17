@@ -116,6 +116,7 @@ var all = append([]*Resource{
 	def[corev1.Namespace, corev1.NamespaceList](coreV1, "namespaces", "Namespace", cluster, []string{"ns"}, "status", "finalize"),
 	def[corev1.Node, corev1.NodeList](coreV1, "nodes", "Node", cluster, []string{"no"}, "status"),
 	def[corev1.Pod, corev1.PodList](coreV1, "pods", "Pod", namespaced, []string{"po"}, "status", "log", "exec", "attach", "portforward", "eviction", "ephemeralcontainers").inAll(),
+	def[corev1.ReplicationController, corev1.ReplicationControllerList](coreV1, "replicationcontrollers", "ReplicationController", namespaced, []string{"rc"}, "status", "scale").inAll(),
 	def[corev1.Service, corev1.ServiceList](coreV1, "services", "Service", namespaced, []string{"svc"}, "status").inAll(),
 	def[corev1.Endpoints, corev1.EndpointsList](coreV1, "endpoints", "Endpoints", namespaced, []string{"ep"}),
 	def[corev1.ConfigMap, corev1.ConfigMapList](coreV1, "configmaps", "ConfigMap", namespaced, []string{"cm"}),

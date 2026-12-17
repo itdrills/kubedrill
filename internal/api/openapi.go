@@ -68,6 +68,7 @@ var specs = sync.OnceValue(func() map[string]*spec {
 // customSpecs builds documents for the custom resources of the cluster.
 func (s *Server) customSpecs() map[string]*spec {
 	docs := map[string]map[string]any{}
+	paths := map[string]map[string]any{}
 	for _, r := range s.Cluster.Resources() {
 		if r.CRD == nil {
 			continue
@@ -75,6 +76,7 @@ func (s *Server) customSpecs() map[string]*spec {
 		path := "apis/" + r.GVR.Group + "/" + r.GVR.Version
 		if docs[path] == nil {
 			docs[path] = map[string]any{}
+			paths[path] = map[string]any{}
 		}
 		schema := map[string]any{"type": "object"}
 		if js := sim.SchemaOf(r); js != nil {
@@ -90,11 +92,25 @@ func (s *Server) customSpecs() map[string]*spec {
 		props["kind"] = map[string]any{"type": "string", "description": "Kind is a string value representing the REST resource this object represents."}
 		props["metadata"] = map[string]any{"type": "object", "description": "Standard object's metadata."}
 		schema["x-kubernetes-group-version-kind"] = []any{map[string]any{"group": r.GVR.Group, "version": r.GVR.Version, "kind": r.Kind}}
-		docs[path][strings.Join([]string{r.GVR.Group, r.GVR.Version, r.Kind}, ".")] = schema
+		name := strings.Join([]string{r.GVR.Group, r.GVR.Version, r.Kind}, ".")
+		docs[path][name] = schema
+		// kubectl finds kinds and supported parameters through the paths.
+		url := "/" + path + "/"
+		if r.Namespaced {
+			url += "namespaces/{namespace}/"
+		}
+		op := func(params ...any) map[string]any {
+			return map[string]any{"x-kubernetes-group-version-kind": map[string]any{"group": r.GVR.Group, "version": r.GVR.Version, "kind": r.Kind}, "parameters": params,
+				"responses": map[string]any{"200": map[string]any{"description": "OK"}}}
+		}
+		query := func(n string) any {
+			return map[string]any{"name": n, "in": "query", "schema": map[string]any{"type": "string", "uniqueItems": true}}
+		}
+		paths[path][url+r.GVR.Resource+"/{name}"] = map[string]any{"get": op(), "patch": op(query("dryRun"), query("fieldManager"), query("fieldValidation"), query("force"))}
 	}
 	out := map[string]*spec{}
 	for path, schemas := range docs {
-		b, _ := json.Marshal(map[string]any{"openapi": "3.0.0", "info": map[string]any{"title": "Kubernetes CRD Swagger", "version": "v0.1.0"}, "paths": map[string]any{}, "components": map[string]any{"schemas": schemas}})
+		b, _ := json.Marshal(map[string]any{"openapi": "3.0.0", "info": map[string]any{"title": "Kubernetes CRD Swagger", "version": "v0.1.0"}, "paths": paths[path], "components": map[string]any{"schemas": schemas}})
 		out[path] = &spec{data: b, hash: hashOf(b)}
 	}
 	return out

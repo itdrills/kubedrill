@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -12,6 +13,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
@@ -176,6 +178,16 @@ func (c *Cluster) syncDeployment(d *appsv1.Deployment) {
 	}
 	desired := *d.Spec.Replicas
 	if d.Spec.Paused {
+		// No rollout, but scaling the only active replica set still works.
+		var live []*appsv1.ReplicaSet
+		for _, rs := range rsList {
+			if *rs.Spec.Replicas > 0 {
+				live = append(live, rs)
+			}
+		}
+		if len(live) == 1 && *live[0].Spec.Replicas != desired {
+			c.scaleRS(d, live[0], desired)
+		}
 		return
 	}
 	if newRS == nil {
@@ -218,6 +230,11 @@ func (c *Cluster) syncDeployment(d *appsv1.Deployment) {
 		// Rollback to an older template: it becomes the newest revision.
 		newRS.Annotations[revisionAnnotation] = strconv.FormatInt(maxRev+1, 10)
 		_, _ = c.Store.Update(gvrReplicaSets, newRS)
+	}
+	if copyAnnotations(d, newRS) {
+		if updated, err := c.Store.Update(gvrReplicaSets, newRS); err == nil {
+			newRS = updated.(*appsv1.ReplicaSet)
+		}
 	}
 	if d.Annotations[revisionAnnotation] != newRS.Annotations[revisionAnnotation] {
 		if d.Annotations == nil {
@@ -310,6 +327,23 @@ func (c *Cluster) syncDeployment(d *appsv1.Deployment) {
 		_ = c.delete(res("replicasets"), idle[0], metav1.DeletePropagationBackground)
 		idle = idle[1:]
 	}
+}
+
+// copyAnnotations carries annotations such as kubernetes.io/change-cause over
+// to the current replica set, like the deployment controller does.
+func copyAnnotations(d *appsv1.Deployment, rs *appsv1.ReplicaSet) bool {
+	changed := false
+	for k, v := range d.Annotations {
+		switch k {
+		case corev1.LastAppliedConfigAnnotation, revisionAnnotation, "deployment.kubernetes.io/revision-history", "deployment.kubernetes.io/desired-replicas", "deployment.kubernetes.io/max-replicas":
+			continue
+		}
+		if rs.Annotations[k] != v {
+			rs.Annotations[k] = v
+			changed = true
+		}
+	}
+	return changed
 }
 
 func activeOld(olds []*appsv1.ReplicaSet) int32 {
@@ -435,51 +469,68 @@ func (c *Cluster) replicaName(rs *appsv1.ReplicaSet) string {
 
 func (c *Cluster) syncReplicaSets() {
 	for _, rs := range listTyped[*appsv1.ReplicaSet](c, gvrReplicaSets, "") {
-		pods := c.ownedPods(string(rs.UID), rs.Namespace)
-		var active []*corev1.Pod
-		for _, p := range pods {
-			if activePod(p) {
-				active = append(active, p)
-			}
+		c.syncReplicas(rs, rs, "ReplicaSet", int(*rs.Spec.Replicas), &rs.Spec.Template, func() string { return c.replicaName(rs) })
+	}
+	for _, rc := range listTyped[*corev1.ReplicationController](c, gvrRCs, "") {
+		c.syncReplicas(rc, rc, "ReplicationController", int(ptr.Deref(rc.Spec.Replicas, 1)), rc.Spec.Template,
+			func() string { return c.podName("ReplicationController", rc.Namespace, rc.Name, rc.Name+"-") })
+	}
+}
+
+// syncReplicas creates or deletes pods of one owner until n are active.
+func (c *Cluster) syncReplicas(o runtime.Object, m metav1.Object, kind string, n int, template *corev1.PodTemplateSpec, name func() string) {
+	controller := strings.ToLower(kind[:len("ReplicaSet")]) + "-controller"
+	if kind == "ReplicationController" {
+		controller = "replication-controller"
+	}
+	pods := c.ownedPods(string(m.GetUID()), m.GetNamespace())
+	var active []*corev1.Pod
+	for _, p := range pods {
+		if activePod(p) {
+			active = append(active, p)
 		}
-		diff := len(active) - int(*rs.Spec.Replicas)
-		switch {
-		case diff < 0:
-			for i := 0; i < -diff; i++ {
-				tmpl := rs.Spec.Template.DeepCopy()
-				pod := &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: c.replicaName(rs), Namespace: rs.Namespace,
-						Labels: tmpl.Labels, Annotations: tmpl.Annotations,
-						OwnerReferences: []metav1.OwnerReference{controllerRef("ReplicaSet", rs.Name, string(rs.UID))},
-					},
-					Spec: tmpl.Spec,
-				}
-				if _, err := c.create(res("pods"), pod, false); err != nil {
-					c.recordEvent(rs, "ReplicaSet", corev1.EventTypeWarning, "FailedCreate", "Error creating: "+err.Error(), "replicaset-controller", "")
-					break
-				}
-				c.recordEvent(rs, "ReplicaSet", corev1.EventTypeNormal, "SuccessfulCreate", "Created pod: "+pod.Name, "replicaset-controller", "")
+	}
+	diff := len(active) - n
+	switch {
+	case diff < 0:
+		for i := 0; i < -diff; i++ {
+			tmpl := template.DeepCopy()
+			ref := controllerRef(kind, m.GetName(), string(m.GetUID()))
+			if kind == "ReplicationController" {
+				ref.APIVersion = "v1"
 			}
-		case diff > 0:
-			// Delete the least valuable pods first: unscheduled, pending, not ready, newest.
-			sort.SliceStable(active, func(i, j int) bool {
-				a, b := active[i], active[j]
-				if (a.Spec.NodeName == "") != (b.Spec.NodeName == "") {
-					return a.Spec.NodeName == ""
-				}
-				if (a.Status.Phase == corev1.PodPending) != (b.Status.Phase == corev1.PodPending) {
-					return a.Status.Phase == corev1.PodPending
-				}
-				if podReady(a) != podReady(b) {
-					return !podReady(a)
-				}
-				return b.CreationTimestamp.Before(&a.CreationTimestamp) || (a.CreationTimestamp.Equal(&b.CreationTimestamp) && a.Name > b.Name)
-			})
-			for _, p := range active[:diff] {
-				if err := c.delete(res("pods"), p, metav1.DeletePropagationBackground); err == nil {
-					c.recordEvent(rs, "ReplicaSet", corev1.EventTypeNormal, "SuccessfulDelete", "Deleted pod: "+p.Name, "replicaset-controller", "")
-				}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: name(), Namespace: m.GetNamespace(),
+					Labels: tmpl.Labels, Annotations: tmpl.Annotations,
+					OwnerReferences: []metav1.OwnerReference{ref},
+				},
+				Spec: tmpl.Spec,
+			}
+			if _, err := c.create(res("pods"), pod, false); err != nil {
+				c.recordEvent(o, kind, corev1.EventTypeWarning, "FailedCreate", "Error creating: "+err.Error(), controller, "")
+				break
+			}
+			c.recordEvent(o, kind, corev1.EventTypeNormal, "SuccessfulCreate", "Created pod: "+pod.Name, controller, "")
+		}
+	case diff > 0:
+		// Delete the least valuable pods first: unscheduled, pending, not ready, newest.
+		sort.SliceStable(active, func(i, j int) bool {
+			a, b := active[i], active[j]
+			if (a.Spec.NodeName == "") != (b.Spec.NodeName == "") {
+				return a.Spec.NodeName == ""
+			}
+			if (a.Status.Phase == corev1.PodPending) != (b.Status.Phase == corev1.PodPending) {
+				return a.Status.Phase == corev1.PodPending
+			}
+			if podReady(a) != podReady(b) {
+				return !podReady(a)
+			}
+			return b.CreationTimestamp.Before(&a.CreationTimestamp) || (a.CreationTimestamp.Equal(&b.CreationTimestamp) && a.Name > b.Name)
+		})
+		for _, p := range active[:diff] {
+			if err := c.delete(res("pods"), p, metav1.DeletePropagationBackground); err == nil {
+				c.recordEvent(o, kind, corev1.EventTypeNormal, "SuccessfulDelete", "Deleted pod: "+p.Name, controller, "")
 			}
 		}
 	}
@@ -506,6 +557,22 @@ func (c *Cluster) syncReplicaSetStatus() {
 		st.Conditions = rs.Status.Conditions
 		rs.Status = st
 		_, _ = c.Store.Update(gvrReplicaSets, rs)
+	}
+	for _, rc := range listTyped[*corev1.ReplicationController](c, gvrRCs, "") {
+		st := corev1.ReplicationControllerStatus{ObservedGeneration: rc.Generation, Conditions: rc.Status.Conditions}
+		for _, p := range c.ownedPods(string(rc.UID), rc.Namespace) {
+			if !activePod(p) {
+				continue
+			}
+			st.Replicas++
+			st.FullyLabeledReplicas++
+			if podReady(p) {
+				st.ReadyReplicas++
+				st.AvailableReplicas++
+			}
+		}
+		rc.Status = st
+		_, _ = c.Store.Update(gvrRCs, rc)
 	}
 }
 

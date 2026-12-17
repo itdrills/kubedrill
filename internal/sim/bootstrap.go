@@ -23,6 +23,7 @@ var (
 	gvrNamespaces  = corev1.SchemeGroupVersion.WithResource("namespaces")
 	gvrNodes       = corev1.SchemeGroupVersion.WithResource("nodes")
 	gvrPods        = corev1.SchemeGroupVersion.WithResource("pods")
+	gvrRCs         = corev1.SchemeGroupVersion.WithResource("replicationcontrollers")
 	gvrServices    = corev1.SchemeGroupVersion.WithResource("services")
 	gvrEndpoints   = corev1.SchemeGroupVersion.WithResource("endpoints")
 	gvrConfigMaps  = corev1.SchemeGroupVersion.WithResource("configmaps")

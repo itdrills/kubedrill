@@ -161,7 +161,7 @@ func (s *Server) columnDefs(res *registry.Resource) []metav1.TableColumnDefiniti
 			col{name: "Containers", desc: "Names of each container in the template.", priority: 1},
 			col{name: "Images", desc: "Images referenced by each container in the template.", priority: 1},
 			col{name: "Selector", desc: "Label selector for pods.", priority: 1})
-	case "ReplicaSet":
+	case "ReplicaSet", "ReplicationController":
 		return columns(nameCol,
 			col{name: "Desired", typ: "integer", desc: "Replicas is the number of desired replicas."},
 			col{name: "Current", typ: "integer", desc: "Replicas is the most recently observed number of replicas."},
@@ -242,6 +242,9 @@ func (s *Server) cells(res *registry.Resource, o runtime.Object) []any {
 	case *appsv1.Deployment:
 		c, i := containersImages(x.Spec.Template.Spec)
 		return []any{x.Name, fmt.Sprintf("%d/%d", x.Status.ReadyReplicas, *x.Spec.Replicas), int64(x.Status.UpdatedReplicas), int64(x.Status.AvailableReplicas), s.age(x.CreationTimestamp), c, i, selectorString(x.Spec.Selector)}
+	case *corev1.ReplicationController:
+		c, i := containersImages(x.Spec.Template.Spec)
+		return []any{x.Name, int64(*x.Spec.Replicas), int64(x.Status.Replicas), int64(x.Status.ReadyReplicas), s.age(x.CreationTimestamp), c, i, mapSelector(x.Spec.Selector)}
 	case *appsv1.ReplicaSet:
 		c, i := containersImages(x.Spec.Template.Spec)
 		return []any{x.Name, int64(*x.Spec.Replicas), int64(x.Status.Replicas), int64(x.Status.ReadyReplicas), s.age(x.CreationTimestamp), c, i, selectorString(x.Spec.Selector)}

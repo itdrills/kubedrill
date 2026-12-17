@@ -32,6 +32,7 @@ type command struct {
 	code        int
 	match       []*regexp.Regexp
 	unsupported string
+	wait        time.Duration
 }
 
 func loadCommands(t *testing.T) []command {
@@ -42,6 +43,7 @@ func loadCommands(t *testing.T) []command {
 	}
 	var out []command
 	group := ""
+	wait := time.Duration(0)
 	for i, l := range strings.Split(string(b), "\n") {
 		if l == "" || strings.HasPrefix(l, "# ") {
 			continue
@@ -52,7 +54,16 @@ func loadCommands(t *testing.T) []command {
 			continue
 		}
 		if kind == "$" {
-			out = append(out, command{group: group, line: rest})
+			out = append(out, command{group: group, line: rest, wait: wait})
+			wait = 0
+			continue
+		}
+		if kind == "%" { // pause in milliseconds before the next command
+			ms, err := strconv.Atoi(rest)
+			if err != nil {
+				t.Fatalf("commands.txt:%d: %v", i+1, err)
+			}
+			wait = time.Duration(ms) * time.Millisecond
 			continue
 		}
 		c := &out[len(out)-1]
@@ -168,6 +179,7 @@ func TestKubectlCommands(t *testing.T) {
 			dir := setupDir(t)
 			run := startCluster(t)
 			for _, c := range cmds[i:j] {
+				time.Sleep(c.wait)
 				line, file, _ := strings.Cut(c.line, " < ")
 				var in []byte
 				if file != "" {

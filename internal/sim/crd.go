@@ -28,6 +28,15 @@ func (c *Cluster) loadCRDs() {
 	c.dyn.Store(&out)
 }
 
+func asCRD(o runtime.Object) *apiextensionsv1.CustomResourceDefinition {
+	crd, ok := o.(*apiextensionsv1.CustomResourceDefinition)
+	if !ok {
+		return nil
+	}
+	defaultCRD(crd)
+	return crd
+}
+
 func defaultCRD(crd *apiextensionsv1.CustomResourceDefinition) {
 	n := &crd.Spec.Names
 	if n.Singular == "" {

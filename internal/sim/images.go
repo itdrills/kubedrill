@@ -351,6 +351,11 @@ func (c *Cluster) planRun(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *corev1.Co
 		_, known = commands[path.Base(argv[0])]
 	}
 	own := len(spec.Command) == 0 && (len(prof.Entry) > 0 || !prof.Shell)
+	if !known && len(argv) > 0 && !prof.Shell {
+		// The program of the image, called explicitly.
+		program, _, _ := strings.Cut(prof.Main, " ")
+		own = own || path.Base(argv[0]) == path.Base(program)
+	}
 	if len(argv) == 0 || !known && (own || prof == defaultProfile || prof.Simulated) || own && prof.Server != "" && prof.Server != "nginx" && len(spec.Args) == 0 {
 		// The default server of the image, or a program that is not modelled:
 		// it is assumed to run.
