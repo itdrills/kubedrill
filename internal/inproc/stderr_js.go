@@ -23,6 +23,8 @@ func init() {
 }
 
 var (
+	// The page removes the global variable after the start.
+	pageFS     = js.Global().Get("fs")
 	stderrMu   sync.Mutex
 	stderrOuts []io.Writer
 	stderrHook js.Func
@@ -48,7 +50,7 @@ func captureStderr(w io.Writer) func() {
 			}
 			return nil
 		})
-		js.Global().Get("fs").Set("onStderr", stderrHook)
+		pageFS.Set("onStderr", stderrHook)
 	}
 	stderrOuts = append(stderrOuts, w)
 	return func() {

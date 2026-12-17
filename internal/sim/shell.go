@@ -1043,7 +1043,6 @@ func b2i(b bool) int {
 type fileWriter struct {
 	p      *process
 	path   string
-	err    io.Writer
 	append bool
 }
 

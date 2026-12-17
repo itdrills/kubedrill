@@ -26,7 +26,6 @@ const (
 )
 
 var (
-	gvrLeases            = coordinationv1.SchemeGroupVersion.WithResource("leases")
 	gvrComponentStatuses = corev1.SchemeGroupVersion.WithResource("componentstatuses")
 )
 

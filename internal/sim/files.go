@@ -537,9 +537,10 @@ func (c *Cluster) imageFiles(pod *corev1.Pod, rt *podRT, spec *corev1.Container)
 	}
 	out["/etc/hosts"] = hosts
 	resolv := ""
-	if pod.Spec.DNSPolicy == corev1.DNSClusterFirst || pod.Spec.DNSPolicy == corev1.DNSClusterFirstWithHostNet {
+	switch pod.Spec.DNSPolicy {
+	case corev1.DNSClusterFirst, corev1.DNSClusterFirstWithHostNet:
 		resolv = fmt.Sprintf("search %s.svc.cluster.local svc.cluster.local cluster.local\nnameserver 10.96.0.10\noptions ndots:5\n", pod.Namespace)
-	} else if pod.Spec.DNSPolicy == corev1.DNSDefault {
+	case corev1.DNSDefault:
 		resolv = "nameserver 172.18.0.1\noptions ndots:0\n"
 	}
 	if d := pod.Spec.DNSConfig; d != nil {

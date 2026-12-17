@@ -990,10 +990,10 @@ func (c *Cluster) writePodStatus(pod *corev1.Pod, rt *podRT, now time.Time) {
 		spec := &pod.Spec.Containers[i]
 		ct := rt.ctr(spec.Name)
 		cs := c.containerStatus(pod, rt, ct, spec, false, now)
-		switch {
-		case ct.Phase == cDone:
+		switch ct.Phase {
+		case cDone:
 			anyFailed = anyFailed || ct.Term.ExitCode != 0
-		case ct.Phase == cRunning, ct.Phase == cTerminated:
+		case cRunning, cTerminated:
 			anyRunning, allDone = true, false // a pod stays Running while restarting
 		default:
 			allDone = false

@@ -13,7 +13,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/json"
 	"sigs.k8s.io/yaml"
 
@@ -330,14 +329,4 @@ func (c *Cluster) settle(clock *FakeClock, until time.Time, budget int) {
 			quiet = 0
 		}
 	}
-}
-
-// resourceOf finds the storage resource of a group and kind.
-func (c *Cluster) resourceOf(gk schema.GroupKind) *registry.Resource {
-	for _, r := range c.Resources() {
-		if r.GVK().GroupKind() == gk && !r.Virtual {
-			return r.Stored()
-		}
-	}
-	return nil
 }
