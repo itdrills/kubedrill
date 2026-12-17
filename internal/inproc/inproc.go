@@ -99,6 +99,9 @@ type Command struct {
 	Terminal bool
 	// Record is called for every object request of the command.
 	Record func(api.Access)
+	// Edit opens a file for "kubectl edit" in builds without processes (the
+	// browser); elsewhere kubectl starts $EDITOR.
+	Edit func(path string) error
 }
 
 // run is the state of a running command.
@@ -106,6 +109,7 @@ type run struct {
 	ctx    context.Context
 	user   sim.User
 	record func(api.Access)
+	edit   func(string) error
 	err    io.Writer
 
 	once sync.Once
@@ -215,7 +219,7 @@ var streaming = []string{"exec", "attach", "cp", "debug", "run", "port-forward"}
 func (k *Kubectl) Run(ctx context.Context, c Command) int {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	r := &run{ctx: ctx, record: c.Record, done: make(chan struct{})}
+	r := &run{ctx: ctx, record: c.Record, edit: c.Edit, done: make(chan struct{})}
 	out := &lockedWriter{w: c.Out, r: r}
 	errOut := &lockedWriter{w: c.Err, r: r}
 	if c.Terminal {

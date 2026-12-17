@@ -47,11 +47,11 @@ func labelsSet(m map[string]string) labels.Set { return labels.Set(m) }
 
 // NodeSpec describes a simulated node.
 type NodeSpec struct {
-	Name         string
-	ControlPlane bool
-	CPU          string
-	Memory       string
-	IP           string
+	Name         string `json:"name"`
+	ControlPlane bool   `json:"controlPlane"`
+	CPU          string `json:"cpu"`
+	Memory       string `json:"memory"`
+	IP           string `json:"ip"`
 }
 
 // DefaultNodes is the simulated topology: one control plane, two workers.

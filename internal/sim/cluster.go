@@ -73,6 +73,7 @@ type Cluster struct {
 	Clock Clock
 	st    *State
 	seed  string
+	shift *shiftClock
 	// images verifies image references online; nil means offline catalog only.
 	images ImageVerifier
 	opts   Options
@@ -111,7 +112,8 @@ func New(opts Options) *Cluster {
 	if len(opts.Nodes) == 0 {
 		opts.Nodes = DefaultNodes()
 	}
-	c := &Cluster{Store: store.New(), Clock: &shiftClock{Clock: opts.Clock}, st: newState(), seed: opts.Seed, images: opts.ImageVerifier, opts: opts}
+	shift := &shiftClock{Clock: opts.Clock}
+	c := &Cluster{Store: store.New(), Clock: shift, shift: shift, st: newState(), seed: opts.Seed, images: opts.ImageVerifier, opts: opts}
 	c.mu.Lock()
 	c.bootstrap()
 	c.reconcile()

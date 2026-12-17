@@ -41,6 +41,7 @@ cp go.sum "${MOD%.mod}.sum"
 GOOS=js GOARCH=wasm "$GO" build -modfile "$MOD" -trimpath -ldflags="-s -w" -o "$OUT/kubedrill.wasm" ./cmd/kubedrill-wasm
 cp "$("$GO" env GOROOT)/lib/wasm/wasm_exec.js" "$OUT/wasm_exec.js"
 chmod u+w "$OUT/wasm_exec.js"
+cp web/kubedrill.mjs web/kubedrill.d.mts web/memfs.mjs "$OUT/"
 
 gzip -9 -n -k -f "$OUT/kubedrill.wasm"
 if command -v brotli >/dev/null; then
