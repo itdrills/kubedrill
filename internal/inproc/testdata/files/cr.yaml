@@ -1,0 +1,4 @@
+apiVersion: ops.example.com/v1
+kind: Backup
+metadata: {name: nightly}
+spec: {schedule: "0 2 * * *"}

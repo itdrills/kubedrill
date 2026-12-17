@@ -14,6 +14,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/duration"
 
@@ -136,7 +137,11 @@ func (s *Server) toTable(res *registry.Resource, objs []runtime.Object, r *http.
 }
 
 func (s *Server) columnDefs(res *registry.Resource) []metav1.TableColumnDefinition {
-	switch res.Kind {
+	kind := res.Kind
+	if res.CRD != nil {
+		kind = ""
+	}
+	switch kind {
 	case "Pod":
 		return columns(nameCol,
 			col{name: "Ready", desc: "The aggregate readiness state of this pod for accepting traffic."},
@@ -191,7 +196,7 @@ func (s *Server) columnDefs(res *registry.Resource) []metav1.TableColumnDefiniti
 	case "Secret":
 		return columns(nameCol, col{name: "Type", desc: "The type of the secret"}, col{name: "Data", typ: "integer", desc: "Number of keys."}, ageCol)
 	case "ServiceAccount":
-		return columns(nameCol, col{name: "Secrets", typ: "integer", desc: "Number of secrets."}, ageCol)
+		return columns(nameCol, ageCol)
 	case "Endpoints":
 		return columns(nameCol, col{name: "Endpoints", desc: "Endpoints of the service."}, ageCol)
 	case "EndpointSlice":
@@ -221,6 +226,12 @@ func (s *Server) columnDefs(res *registry.Resource) []metav1.TableColumnDefiniti
 			col{name: "Count", desc: "The number of times this event has occurred.", priority: 1},
 			col{name: "Name", desc: "Name of the event.", priority: 1})
 	}
+	if cols, ok := kindColumns[res.Kind]; ok && res.CRD == nil {
+		return columns(cols...)
+	}
+	if res.CRD != nil {
+		return customColumns(res)
+	}
 	return columns(nameCol, ageCol)
 }
 
@@ -245,7 +256,7 @@ func (s *Server) cells(res *registry.Resource, o runtime.Object) []any {
 	case *corev1.Secret:
 		return []any{x.Name, string(x.Type), int64(len(x.Data)), s.age(x.CreationTimestamp)}
 	case *corev1.ServiceAccount:
-		return []any{x.Name, int64(len(x.Secrets)), s.age(x.CreationTimestamp)}
+		return []any{x.Name, s.age(x.CreationTimestamp)}
 	case *corev1.Endpoints:
 		return []any{x.Name, endpointsString(x), s.age(x.CreationTimestamp)}
 	case *discoveryv1.EndpointSlice:
@@ -277,6 +288,12 @@ func (s *Server) cells(res *registry.Resource, o runtime.Object) []any {
 			src += ", " + x.Source.Host
 		}
 		return []any{s.age(x.LastTimestamp), x.Type, x.Reason, obj, x.InvolvedObject.FieldPath, src, strings.TrimSpace(x.Message), s.age(x.FirstTimestamp), int64(x.Count), x.Name}
+	}
+	if u, ok := o.(*unstructured.Unstructured); ok {
+		return s.customCells(res, u)
+	}
+	if cells := s.kindCells(o); cells != nil {
+		return cells
 	}
 	m, _ := meta.Accessor(o)
 	return []any{m.GetName(), s.age(m.GetCreationTimestamp())}
@@ -358,59 +375,128 @@ func (s *Server) nodeCells(n *corev1.Node) []any {
 			external = a.Address
 		}
 	}
+	kernel := n.Status.NodeInfo.KernelVersion
+	if a := n.Status.NodeInfo.Architecture; a != "" {
+		kernel += " (" + a + ")"
+	}
 	return []any{n.Name, status, orNone(strings.Join(roles, ",")), s.age(n.CreationTimestamp), n.Status.NodeInfo.KubeletVersion,
-		internal, external, n.Status.NodeInfo.OSImage, n.Status.NodeInfo.KernelVersion, n.Status.NodeInfo.ContainerRuntimeVersion}
+		internal, external, n.Status.NodeInfo.OSImage, kernel, n.Status.NodeInfo.ContainerRuntimeVersion}
 }
 
-// podCells mirrors the status logic of kubectl's pod printer.
+// podCells mirrors printPod of the API server, including init containers.
 func (s *Server) podCells(p *corev1.Pod) []any {
-	restarts := 0
-	total := len(p.Spec.Containers)
-	ready := 0
-	var lastRestart time.Time
+	restarts, sidecarRestarts, total, ready := 0, 0, len(p.Spec.Containers), 0
+	var lastRestart, lastSidecarRestart time.Time
 	reason := string(p.Status.Phase)
 	if p.Status.Reason != "" {
 		reason = p.Status.Reason
 	}
-	hasRunning := false
-	for i := len(p.Status.ContainerStatuses) - 1; i >= 0; i-- {
-		cs := p.Status.ContainerStatuses[i]
+	initialized, podReady := false, false
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Reason == corev1.PodReasonSchedulingGated {
+			reason = corev1.PodReasonSchedulingGated
+		}
+		initialized = initialized || c.Type == corev1.PodInitialized && c.Status == corev1.ConditionTrue
+		podReady = podReady || c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+	}
+	sidecar := map[string]bool{}
+	for _, c := range p.Spec.InitContainers {
+		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			sidecar[c.Name] = true
+			total++
+		}
+	}
+	finished := func(cs corev1.ContainerStatus, last *time.Time) {
+		if t := cs.LastTerminationState.Terminated; t != nil && t.FinishedAt.After(*last) {
+			*last = t.FinishedAt.Time
+		}
+	}
+	terminated := func(t *corev1.ContainerStateTerminated) string {
+		switch {
+		case t.Reason != "":
+			return t.Reason
+		case t.Signal != 0:
+			return fmt.Sprintf("Signal:%d", t.Signal)
+		}
+		return fmt.Sprintf("ExitCode:%d", t.ExitCode)
+	}
+	initializing := false
+	for i, cs := range p.Status.InitContainerStatuses {
 		restarts += int(cs.RestartCount)
-		if cs.LastTerminationState.Terminated != nil {
-			if t := cs.LastTerminationState.Terminated.FinishedAt.Time; t.After(lastRestart) {
-				lastRestart = t
-			}
+		finished(cs, &lastRestart)
+		if sidecar[cs.Name] {
+			sidecarRestarts += int(cs.RestartCount)
+			finished(cs, &lastSidecarRestart)
 		}
 		switch {
-		case cs.State.Waiting != nil && cs.State.Waiting.Reason != "":
-			reason = cs.State.Waiting.Reason
-		case cs.State.Terminated != nil && cs.State.Terminated.Reason != "":
-			reason = cs.State.Terminated.Reason
-		case cs.State.Terminated != nil:
-			if cs.State.Terminated.Signal != 0 {
-				reason = fmt.Sprintf("Signal:%d", cs.State.Terminated.Signal)
-			} else {
-				reason = fmt.Sprintf("ExitCode:%d", cs.State.Terminated.ExitCode)
+		case cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0:
+			continue
+		case sidecar[cs.Name] && cs.Started != nil && *cs.Started:
+			if cs.Ready {
+				ready++
 			}
-		case cs.Ready && cs.State.Running != nil:
-			hasRunning = true
-			ready++
+			continue
+		case cs.State.Terminated != nil:
+			reason = "Init:" + terminated(cs.State.Terminated)
+		case cs.State.Waiting != nil && cs.State.Waiting.Reason != "" && cs.State.Waiting.Reason != "PodInitializing":
+			reason = "Init:" + cs.State.Waiting.Reason
+		default:
+			reason = fmt.Sprintf("Init:%d/%d", i, len(p.Spec.InitContainers))
+		}
+		initializing = true
+		break
+	}
+	if !initializing || initialized {
+		restarts, lastRestart = sidecarRestarts, lastSidecarRestart
+		hasRunning, errorReason := false, ""
+		for i := len(p.Status.ContainerStatuses) - 1; i >= 0; i-- {
+			cs := p.Status.ContainerStatuses[i]
+			restarts += int(cs.RestartCount)
+			finished(cs, &lastRestart)
+			switch {
+			case cs.State.Waiting != nil && cs.State.Waiting.Reason != "":
+				reason = cs.State.Waiting.Reason
+			case cs.State.Terminated != nil:
+				reason = terminated(cs.State.Terminated)
+				if cs.State.Terminated.ExitCode != 0 {
+					errorReason = reason
+				}
+			case cs.Ready && cs.State.Running != nil:
+				hasRunning = true
+				ready++
+			}
+		}
+		if reason == "Completed" {
+			switch {
+			case hasRunning && podReady:
+				reason = "Running"
+			case errorReason != "":
+				reason = errorReason
+			case hasRunning:
+				reason = "NotReady"
+			}
 		}
 	}
-	if reason == "Completed" && hasRunning {
-		reason = "Running"
-	}
-	if p.DeletionTimestamp != nil {
+	if p.DeletionTimestamp != nil && p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
 		reason = "Terminating"
 	}
 	restartStr := fmt.Sprint(restarts)
 	if restarts > 0 && !lastRestart.IsZero() {
 		restartStr = fmt.Sprintf("%d (%s ago)", restarts, duration.HumanDuration(s.Cluster.Clock.Now().Sub(lastRestart)))
 	}
-	node := orNone(p.Spec.NodeName)
-	ip := orNone(p.Status.PodIP)
 	gates := "<none>"
-	return []any{p.Name, fmt.Sprintf("%d/%d", ready, total), reason, restartStr, s.age(p.CreationTimestamp), ip, node, "<none>", gates}
+	if n := len(p.Spec.ReadinessGates); n > 0 {
+		met := 0
+		for _, g := range p.Spec.ReadinessGates {
+			for _, c := range p.Status.Conditions {
+				if c.Type == g.ConditionType && c.Status == corev1.ConditionTrue {
+					met++
+				}
+			}
+		}
+		gates = fmt.Sprintf("%d/%d", met, n)
+	}
+	return []any{p.Name, fmt.Sprintf("%d/%d", ready, total), reason, restartStr, s.age(p.CreationTimestamp), orNone(p.Status.PodIP), orNone(p.Spec.NodeName), orNone(p.Status.NominatedNodeName), gates}
 }
 
 func ingressClassOf(ing *networkingv1.Ingress) string {

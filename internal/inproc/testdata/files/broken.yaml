@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Pod
+metadata: {name: broken}
+spec:
+  containers:
+  - name: c
+    image: nginx:1.29
+    imagePullPolice: Always

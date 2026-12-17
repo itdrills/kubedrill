@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -108,6 +109,8 @@ func (c *Cluster) setDefaults(res *registry.Resource, obj runtime.Object) {
 			o.Data[k] = []byte(v)
 		}
 		o.StringData = nil
+	default:
+		c.defaultKind(res, obj)
 	}
 }
 
@@ -136,8 +139,26 @@ func defaultPodSpec(s *corev1.PodSpec) {
 	for i := range s.InitContainers {
 		defaultContainer(&s.InitContainers[i])
 	}
+	for i := range s.EphemeralContainers {
+		ct := corev1.Container(s.EphemeralContainers[i].EphemeralContainerCommon)
+		defaultContainer(&ct)
+		s.EphemeralContainers[i].EphemeralContainerCommon = corev1.EphemeralContainerCommon(ct)
+	}
+	if s.EnableServiceLinks == nil {
+		s.EnableServiceLinks = ptr.To(true)
+	}
+	s.DeprecatedServiceAccount = s.ServiceAccountName
 	for i := range s.Volumes {
 		v := &s.Volumes[i]
+		if v.HostPath != nil && v.HostPath.Type == nil {
+			v.HostPath.Type = ptr.To(corev1.HostPathUnset)
+		}
+		if v.Projected != nil && v.Projected.DefaultMode == nil {
+			v.Projected.DefaultMode = ptr.To[int32](0o644)
+		}
+		if v.DownwardAPI != nil && v.DownwardAPI.DefaultMode == nil {
+			v.DownwardAPI.DefaultMode = ptr.To[int32](0o644)
+		}
 		if v.ConfigMap != nil && v.ConfigMap.DefaultMode == nil {
 			v.ConfigMap.DefaultMode = ptr.To[int32](0o644)
 		}
@@ -148,6 +169,20 @@ func defaultPodSpec(s *corev1.PodSpec) {
 }
 
 func defaultContainer(ct *corev1.Container) {
+	// Limits without requests become the requests.
+	for k, v := range ct.Resources.Limits {
+		if _, ok := ct.Resources.Requests[k]; !ok {
+			if ct.Resources.Requests == nil {
+				ct.Resources.Requests = corev1.ResourceList{}
+			}
+			ct.Resources.Requests[k] = v.DeepCopy()
+		}
+	}
+	for i := range ct.Env {
+		if v := ct.Env[i].ValueFrom; v != nil && v.FieldRef != nil && v.FieldRef.APIVersion == "" {
+			v.FieldRef.APIVersion = "v1"
+		}
+	}
 	if ct.TerminationMessagePath == "" {
 		ct.TerminationMessagePath = corev1.TerminationMessagePathDefault
 	}
@@ -230,7 +265,8 @@ func (c *Cluster) validate(res *registry.Resource, obj, old runtime.Object) erro
 		switch res.Kind {
 		case "Namespace", "Service":
 			msgs = validation.IsDNS1123Label(m.GetName())
-		case "Event":
+		case "Event", "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding":
+			// RBAC names may contain ':', events are named by controllers.
 		default:
 			msgs = validation.IsDNS1123Subdomain(m.GetName())
 		}
@@ -268,7 +304,29 @@ func (c *Cluster) validate(res *registry.Resource, obj, old runtime.Object) erro
 		if len(o.Spec.Ports) == 0 && o.Spec.ClusterIP != corev1.ClusterIPNone && o.Spec.Type != corev1.ServiceTypeExternalName {
 			errs = append(errs, field.Required(field.NewPath("spec", "ports"), ""))
 		}
+		switch o.Spec.Type {
+		case corev1.ServiceTypeClusterIP, corev1.ServiceTypeNodePort, corev1.ServiceTypeLoadBalancer:
+		case corev1.ServiceTypeExternalName:
+			if o.Spec.ExternalName == "" {
+				errs = append(errs, field.Required(field.NewPath("spec", "externalName"), ""))
+			}
+		default:
+			errs = append(errs, field.NotSupported(field.NewPath("spec", "type"), o.Spec.Type, []string{"ClusterIP", "ExternalName", "LoadBalancer", "NodePort"}))
+		}
 		for i, p := range o.Spec.Ports {
+			if p.NodePort != 0 {
+				np := field.NewPath("spec", "ports").Index(i).Child("nodePort")
+				switch {
+				case o.Spec.Type != corev1.ServiceTypeNodePort && o.Spec.Type != corev1.ServiceTypeLoadBalancer:
+					if old == nil {
+						errs = append(errs, field.Forbidden(np, "may not be used when `type` is '"+string(o.Spec.Type)+"'"))
+					}
+				case p.NodePort < 30000 || p.NodePort > 32767:
+					errs = append(errs, field.Invalid(np, p.NodePort, "provided port is not in the valid range. The range of valid ports is 30000-32767"))
+				case c.nodePortUsed(o, p.NodePort, p.Protocol):
+					errs = append(errs, field.Invalid(np, p.NodePort, "provided port is already allocated"))
+				}
+			}
 			if p.Port < 1 || p.Port > 65535 {
 				errs = append(errs, field.Invalid(field.NewPath("spec", "ports").Index(i).Child("port"), p.Port, "must be between 1 and 65535, inclusive"))
 			}
@@ -285,17 +343,40 @@ func (c *Cluster) validate(res *registry.Resource, obj, old runtime.Object) erro
 		oldIC, _ := old.(*networkingv1.IngressClass)
 		errs = append(errs, validateIngressClass(o, oldIC)...)
 	case *corev1.ConfigMap:
+		if was, ok := old.(*corev1.ConfigMap); ok && ptr.Deref(was.Immutable, false) {
+			if !ptr.Deref(o.Immutable, false) {
+				errs = append(errs, field.Forbidden(field.NewPath("immutable"), "field is immutable when `immutable` is set"))
+			}
+			if !reflect.DeepEqual(o.Data, was.Data) {
+				errs = append(errs, field.Forbidden(field.NewPath("data"), "field is immutable when `immutable` is set"))
+			}
+		}
 		for k := range o.Data {
 			for _, msg := range validation.IsConfigMapKey(k) {
 				errs = append(errs, field.Invalid(field.NewPath("data").Key(k), k, msg))
 			}
 		}
 	case *corev1.Secret:
+		if was, ok := old.(*corev1.Secret); ok {
+			if was.Type != o.Type {
+				errs = append(errs, field.Invalid(field.NewPath("type"), o.Type, "field is immutable"))
+			}
+			if ptr.Deref(was.Immutable, false) {
+				if !ptr.Deref(o.Immutable, false) {
+					errs = append(errs, field.Forbidden(field.NewPath("immutable"), "field is immutable when `immutable` is set"))
+				}
+				if !reflect.DeepEqual(o.Data, was.Data) {
+					errs = append(errs, field.Forbidden(field.NewPath("data"), "field is immutable when `immutable` is set"))
+				}
+			}
+		}
 		for k := range o.Data {
 			for _, msg := range validation.IsConfigMapKey(k) {
 				errs = append(errs, field.Invalid(field.NewPath("data").Key(k), k, msg))
 			}
 		}
+	default:
+		errs = append(errs, c.validateKind(res, obj, old)...)
 	}
 	if len(errs) > 0 {
 		return apierrors.NewInvalid(res.GVK().GroupKind(), m.GetName(), errs)
@@ -323,7 +404,49 @@ func validatePodSpec(s *corev1.PodSpec, p *field.Path) field.ErrorList {
 	if len(s.Containers) == 0 {
 		errs = append(errs, field.Required(p.Child("containers"), ""))
 	}
+	volumes, verrs := validateVolumes(s, p)
+	errs = append(errs, verrs...)
+	switch s.RestartPolicy {
+	case corev1.RestartPolicyAlways, corev1.RestartPolicyOnFailure, corev1.RestartPolicyNever:
+	default:
+		errs = append(errs, field.NotSupported(p.Child("restartPolicy"), s.RestartPolicy, []string{"Always", "OnFailure", "Never"}))
+	}
+	for i, t := range s.Tolerations {
+		tp := p.Child("tolerations").Index(i)
+		if t.Key == "" && t.Operator != corev1.TolerationOpExists {
+			errs = append(errs, field.Invalid(tp.Child("operator"), t.Operator, "operator must be Exists when `key` is empty, which means \"match all values and all keys\""))
+		}
+		if t.Operator == corev1.TolerationOpExists && t.Value != "" {
+			errs = append(errs, field.Invalid(tp.Child("operator"), t, "value must be empty when `operator` is 'Exists'"))
+		}
+		switch t.Effect {
+		case "", corev1.TaintEffectNoSchedule, corev1.TaintEffectPreferNoSchedule, corev1.TaintEffectNoExecute:
+		default:
+			errs = append(errs, field.NotSupported(tp.Child("effect"), t.Effect, []string{"NoSchedule", "PreferNoSchedule", "NoExecute"}))
+		}
+	}
 	names := map[string]bool{}
+	for i := range s.InitContainers {
+		ct := &s.InitContainers[i]
+		ip := p.Child("initContainers").Index(i)
+		if ct.Name == "" {
+			errs = append(errs, field.Required(ip.Child("name"), ""))
+		} else if names[ct.Name] {
+			errs = append(errs, field.Duplicate(ip.Child("name"), ct.Name))
+		}
+		names[ct.Name] = true
+		if strings.TrimSpace(ct.Image) == "" {
+			errs = append(errs, field.Required(ip.Child("image"), ""))
+		}
+		errs = append(errs, validateContainerExtras(ct, volumes, ip)...)
+		if !isSidecar(ct) {
+			for name, pr := range map[string]*corev1.Probe{"livenessProbe": ct.LivenessProbe, "readinessProbe": ct.ReadinessProbe, "startupProbe": ct.StartupProbe} {
+				if pr != nil {
+					errs = append(errs, field.Forbidden(ip.Child(name), "may not be set for init containers without restartPolicy=Always"))
+				}
+			}
+		}
+	}
 	for i, ct := range s.Containers {
 		cp := p.Child("containers").Index(i)
 		if ct.Name == "" {
@@ -345,6 +468,7 @@ func validatePodSpec(s *corev1.PodSpec, p *field.Path) field.ErrorList {
 				errs = append(errs, field.Invalid(cp.Child("ports").Index(j).Child("containerPort"), port.ContainerPort, "must be between 1 and 65535, inclusive"))
 			}
 		}
+		errs = append(errs, validateContainerExtras(&ct, volumes, cp)...)
 		for rn, q := range ct.Resources.Requests {
 			if l, ok := ct.Resources.Limits[rn]; ok && q.Cmp(l) > 0 {
 				errs = append(errs, field.Invalid(cp.Child("resources", "requests"), q.String(), fmt.Sprintf("must be less than or equal to %s limit of %s", rn, l.String())))
@@ -370,16 +494,55 @@ func validatePodUpdate(newPod, oldPod *corev1.Pod) field.ErrorList {
 		}
 	}
 	a.ActiveDeadlineSeconds = b.ActiveDeadlineSeconds
+	a.EphemeralContainers = b.EphemeralContainers
+	if len(a.SchedulingGates) > 0 {
+		a.SchedulingGates, a.NodeSelector, a.Affinity = b.SchedulingGates, b.NodeSelector, b.Affinity
+	}
 	a.Tolerations = b.Tolerations
 	a.TerminationGracePeriodSeconds = b.TerminationGracePeriodSeconds
 	if a.NodeName == "" {
 		a.NodeName = b.NodeName
 	}
-	if reflect.DeepEqual(a, b) {
+	if reflect.DeepEqual(a, b) || equalJSON(a, b) {
 		return nil
 	}
 	return field.ErrorList{field.Forbidden(field.NewPath("spec"),
-		"pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)")}
+		"pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)\n"+podSpecDiff(a, b))}
+}
+
+// podSpecDiff shows what differs, like the message of the API server.
+func podSpecDiff(a, b *corev1.PodSpec) string {
+	return strings.TrimRight(diff.Diff(a, b), "\n")
+}
+
+// nodePortUsed reports whether another service owns a node port.
+func (c *Cluster) nodePortUsed(svc *corev1.Service, port int32, proto corev1.Protocol) bool {
+	for _, o := range listTyped[*corev1.Service](c, gvrServices, "") {
+		if o.Name == svc.Name && o.Namespace == svc.Namespace {
+			continue
+		}
+		for _, p := range o.Spec.Ports {
+			if p.NodePort == port && p.Protocol == proto {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// keepAllocated carries cluster IP and node ports over when an update leaves
+// them out, as "kubectl replace" does.
+func keepAllocated(svc, old *corev1.Service) {
+	if svc.Spec.ClusterIP == "" && svc.Spec.Type != corev1.ServiceTypeExternalName {
+		svc.Spec.ClusterIP = old.Spec.ClusterIP
+	}
+	for i := range svc.Spec.Ports {
+		for _, p := range old.Spec.Ports {
+			if svc.Spec.Ports[i].NodePort == 0 && p.Port == svc.Spec.Ports[i].Port && p.Protocol == svc.Spec.Ports[i].Protocol && (svc.Spec.Type == corev1.ServiceTypeNodePort || svc.Spec.Type == corev1.ServiceTypeLoadBalancer) {
+				svc.Spec.Ports[i].NodePort = p.NodePort
+			}
+		}
+	}
 }
 
 // allocate assigns cluster IPs and node ports to services.
@@ -393,22 +556,31 @@ func (c *Cluster) allocate(res *registry.Resource, obj runtime.Object) {
 			n := c.st.NextSvcIP
 			c.st.NextSvcIP++
 			svc.Spec.ClusterIP = fmt.Sprintf("10.96.%d.%d", n/250, n%250+1)
+			c.setAuto("Service", svc, "clusterIP")
 		}
 		svc.Spec.ClusterIPs = []string{svc.Spec.ClusterIP}
-		if svc.Spec.ClusterIP != corev1.ClusterIPNone {
-			fam := corev1.IPv4Protocol
-			svc.Spec.IPFamilies = []corev1.IPFamily{fam}
-			pol := corev1.IPFamilyPolicySingleStack
-			svc.Spec.IPFamilyPolicy = &pol
-		}
+		svc.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
+		svc.Spec.IPFamilyPolicy = ptr.To(corev1.IPFamilyPolicySingleStack)
+	} else {
+		svc.Spec.ClusterIP, svc.Spec.ClusterIPs, svc.Spec.IPFamilies, svc.Spec.IPFamilyPolicy = "", nil, nil, nil
 	}
 	if svc.Spec.Type == corev1.ServiceTypeNodePort || svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
 		for i := range svc.Spec.Ports {
-			if svc.Spec.Ports[i].NodePort == 0 {
-				svc.Spec.Ports[i].NodePort = c.st.NextPort
+			p := &svc.Spec.Ports[i]
+			if p.NodePort == 0 {
+				for c.nodePortUsed(svc, c.st.NextPort, p.Protocol) {
+					c.st.NextPort++
+				}
+				p.NodePort = c.st.NextPort
 				c.st.NextPort++
+				c.setAuto("Service", svc, fmt.Sprintf("nodePort/%d", p.Port))
 			}
 		}
+	} else {
+		for i := range svc.Spec.Ports {
+			svc.Spec.Ports[i].NodePort = 0
+		}
+		svc.Spec.ExternalTrafficPolicy = ""
 	}
 	if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
 		// No cloud provider: the external IP stays <pending>, as on bare metal.

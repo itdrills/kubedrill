@@ -26,17 +26,34 @@ var gvrEndpointSlices = discoveryv1.SchemeGroupVersion.WithResource("endpointsli
 
 // reconcile runs all controllers until the store stops changing.
 func (c *Cluster) reconcile() {
+	// Warnings about objects of controllers do not reach the client.
+	defer func(w []string) { c.warnings = w }(c.warnings)
 	for i := 0; i < 12; i++ {
 		before := c.Store.ResourceVersion()
 		c.syncNamespaces()
+		c.syncAggregatedRoles()
+		c.syncCRDs()
+		c.syncCSRs()
+		c.syncTokenSecrets()
+		c.syncNodes()
+		c.syncStaticPods()
+		c.syncHPAs()
 		c.syncDeployments()
 		c.syncReplicaSets()
+		c.syncStatefulSets()
+		c.syncDaemonSets()
+		c.syncCronJobs()
+		c.syncJobs()
+		c.syncStorage()
 		c.syncScheduler()
 		c.syncKubelet()
 		c.syncReplicaSetStatus()
 		c.syncDeploymentStatus()
 		c.syncEndpoints()
 		c.syncIngresses()
+		c.syncPDBs()
+		c.syncQuotas()
+		c.expireEvents()
 		if c.Store.ResourceVersion() == before {
 			return
 		}
@@ -60,14 +77,15 @@ func controllerRef(kind, name string, uid string) metav1.OwnerReference {
 // Namespaces: default service account and root CA config map.
 
 func (c *Cluster) syncNamespaces() {
+	c.ca()
 	for _, ns := range listTyped[*corev1.Namespace](c, gvrNamespaces, "") {
 		if _, err := c.Store.Get(gvrSAs, ns.Name, "default"); err != nil {
 			_, _ = c.create(res("serviceaccounts"), &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns.Name}}, false)
 		}
 		if _, err := c.Store.Get(gvrConfigMaps, ns.Name, "kube-root-ca.crt"); err != nil {
 			_, _ = c.create(res("configmaps"), &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{Name: "kube-root-ca.crt", Namespace: ns.Name, Annotations: map[string]string{"kubernetes.io/description": "Contains a CA bundle that can be used to verify the kube-apiserver when using internal endpoints such as the internal service IP or kubernetes.default.svc. (simulated, not a real certificate)"}},
-				Data:       map[string]string{"ca.crt": "-----BEGIN CERTIFICATE-----\nU0lNVUxBVEVEIEJZIEtVQkVTSU0gLSBOT1QgQSBSRUFMIENFUlRJRklDQVRF\n-----END CERTIFICATE-----\n"},
+				ObjectMeta: metav1.ObjectMeta{Name: "kube-root-ca.crt", Namespace: ns.Name, Annotations: map[string]string{"kubernetes.io/description": "Contains a CA bundle that can be used to verify the kube-apiserver when using internal endpoints such as the internal service IP or kubernetes.default.svc."}},
+				Data:       map[string]string{"ca.crt": c.st.Extra[caCertKey]},
 			}, false)
 		}
 	}
@@ -405,6 +423,16 @@ func (c *Cluster) ownedPods(uid string, ns string) []*corev1.Pod {
 	return out
 }
 
+// replicaName names the next pod of a replica set.
+func (c *Cluster) replicaName(rs *appsv1.ReplicaSet) string {
+	for _, o := range rs.OwnerReferences {
+		if o.Kind == "Deployment" {
+			return c.podName("Deployment", rs.Namespace, o.Name, rs.Name+"-")
+		}
+	}
+	return c.podName("ReplicaSet", rs.Namespace, rs.Name, rs.Name+"-")
+}
+
 func (c *Cluster) syncReplicaSets() {
 	for _, rs := range listTyped[*appsv1.ReplicaSet](c, gvrReplicaSets, "") {
 		pods := c.ownedPods(string(rs.UID), rs.Namespace)
@@ -421,7 +449,7 @@ func (c *Cluster) syncReplicaSets() {
 				tmpl := rs.Spec.Template.DeepCopy()
 				pod := &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: rs.Name + "-" + c.suffix(5), Namespace: rs.Namespace,
+						Name: c.replicaName(rs), Namespace: rs.Namespace,
 						Labels: tmpl.Labels, Annotations: tmpl.Annotations,
 						OwnerReferences: []metav1.OwnerReference{controllerRef("ReplicaSet", rs.Name, string(rs.UID))},
 					},
@@ -568,15 +596,16 @@ func resolveTargetPort(sp corev1.ServicePort, p *corev1.Pod) int32 {
 	return sp.Port
 }
 
-func (c *Cluster) ensureKubernetesEndpoints(svc *corev1.Service) {
+func (c *Cluster) ensureKubernetesEndpoints(_ *corev1.Service) {
+	_, cpIP := c.controlPlaneNode()
 	ep := &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Name: "kubernetes", Namespace: "default", Labels: map[string]string{"endpointslice.kubernetes.io/skip-mirror": "true"}},
-		Subsets: []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: DefaultNodes()[0].IP}},
+		Subsets: []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: cpIP}},
 			Ports: []corev1.EndpointPort{{Name: "https", Port: 6443, Protocol: corev1.ProtocolTCP}}}}}
 	c.upsertEndpoints(ep)
 	es := &discoveryv1.EndpointSlice{
 		ObjectMeta:  metav1.ObjectMeta{Name: "kubernetes", Namespace: "default", Labels: map[string]string{discoveryv1.LabelServiceName: "kubernetes"}},
 		AddressType: discoveryv1.AddressTypeIPv4,
-		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{DefaultNodes()[0].IP}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}}},
+		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{cpIP}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}}},
 		Ports:       []discoveryv1.EndpointPort{{Name: ptr.To("https"), Port: ptr.To[int32](6443), Protocol: ptr.To(corev1.ProtocolTCP)}},
 	}
 	c.upsertSlice(es)

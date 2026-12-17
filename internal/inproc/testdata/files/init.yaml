@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Pod
+metadata: {name: init}
+spec:
+  initContainers:
+  - name: setup
+    image: busybox:1.36
+    command: [sh, -c, "echo ready > /work/index.html"]
+    volumeMounts: [{name: w, mountPath: /work}]
+  containers:
+  - name: web
+    image: nginx:1.29
+    volumeMounts: [{name: w, mountPath: /usr/share/nginx/html}]
+  volumes: [{name: w, emptyDir: {}}]

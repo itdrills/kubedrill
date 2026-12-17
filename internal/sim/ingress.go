@@ -54,8 +54,9 @@ func (c *Cluster) ensureIngressAddon() {
 		c.st.Extra = map[string]string{}
 	}
 	c.st.Extra[addonMarker] = "installed"
+	cp, cpIP := c.controlPlaneNode()
 	// Clusters saved by older versions lack the node label kind sets.
-	if o, err := c.Store.Get(gvrNodes, "", DefaultNodes()[0].Name); err == nil {
+	if o, err := c.Store.Get(gvrNodes, "", cp); err == nil {
 		if n := o.(*corev1.Node); n.Labels["ingress-ready"] != "true" {
 			n.Labels["ingress-ready"] = "true"
 			_, _ = c.Store.Update(gvrNodes, n)
@@ -72,7 +73,6 @@ func (c *Cluster) ensureIngressAddon() {
 			Spec: networkingv1.IngressClassSpec{Controller: IngressController},
 		}, false)
 	}
-	cp := DefaultNodes()[0].Name
 	_, _ = c.create(res("services"), &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: IngressControllerName, Namespace: IngressNamespace, Labels: ingressSelectorLbl},
 		Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeNodePort, Selector: ingressSelectorLbl, Ports: []corev1.ServicePort{
@@ -95,7 +95,7 @@ func (c *Cluster) ensureIngressAddon() {
 					Containers: []corev1.Container{{
 						Name: "controller", Image: ingressControllerImg,
 						Args: []string{"/nginx-ingress-controller", "--election-id=ingress-nginx-leader", "--controller-class=" + IngressController,
-							"--ingress-class=" + IngressClassName, "--publish-status-address=" + DefaultNodes()[0].IP, "--watch-ingress-without-class=true"},
+							"--ingress-class=" + IngressClassName, "--publish-status-address=" + cpIP, "--watch-ingress-without-class=true"},
 						Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 80, HostPort: 80}, {Name: "https", ContainerPort: 443, HostPort: 443}},
 						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("90Mi")}},
@@ -390,7 +390,7 @@ func (c *Cluster) syncIngresses() {
 				c.controllerLog(fmt.Sprintf("W controller.go:1130] Error obtaining Endpoints for Ingress %s/%s: %s", ing.Namespace, ing.Name, p))
 			}
 		}
-		addr := DefaultNodes()[0].IP
+		_, addr := c.controlPlaneNode()
 		if lb := ing.Status.LoadBalancer.Ingress; len(lb) != 1 || lb[0].IP != addr {
 			ing.Status.LoadBalancer.Ingress = []networkingv1.IngressLoadBalancerIngress{{IP: addr}}
 			_, _ = c.Store.Update(gvrIngresses, ing)
@@ -428,10 +428,8 @@ func (c *Cluster) controllerLog(line string) {
 		}
 		for _, ct := range rt.Containers {
 			if ct.Phase == cRunning {
-				ct.Logs = append(ct.Logs, line[:1]+ts+"       7 "+line[2:])
-				if n := len(ct.Logs); n > 500 {
-					ct.Logs = ct.Logs[n-500:]
-				}
+				ct.Lines = append(ct.Lines, logLine{At: c.Clock.Now(), Text: line[:1] + ts + "       7 " + line[2:]})
+				ct.Lines = ct.Lines[max(0, len(ct.Lines)-500):]
 			}
 		}
 	}

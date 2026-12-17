@@ -1,0 +1,6 @@
+namePrefix: dev-
+resources: [deployment.yaml]
+images: [{name: nginx, newTag: "1.29"}]
+configMapGenerator:
+- name: conf
+  literals: [MODE=dev]

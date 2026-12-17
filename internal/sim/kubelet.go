@@ -1,14 +1,20 @@
 package sim
 
 import (
+	"bufio"
+	"bytes"
 	"fmt"
+	"io"
+	"math"
 	"slices"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
 // Container phases of the simulated runtime.
@@ -29,6 +35,7 @@ type termInfo struct {
 	StartedAt   time.Time `json:"startedAt"`
 	FinishedAt  time.Time `json:"finishedAt"`
 	ContainerID string    `json:"containerID"`
+	Message     string    `json:"message,omitempty"`
 }
 
 type ctrRT struct {
@@ -55,8 +62,22 @@ type ctrRT struct {
 	NextProbe     time.Time `json:"nextProbe"`
 	LiveFails     int32     `json:"liveFails"`
 	NextLive      time.Time `json:"nextLive"`
-	Logs          []string  `json:"logs"`
-	PrevLogs      []string  `json:"prevLogs"`
+	Lines         []logLine `json:"lines,omitempty"`
+	PrevLines     []logLine `json:"prevLines,omitempty"`
+	// FS is the writable layer, Ops are its future changes.
+	FS        *Files    `json:"fs,omitempty"`
+	Ops       []fsOp    `json:"ops,omitempty"`
+	FollowPos int       `json:"followPos,omitempty"`
+	NextCheck time.Time `json:"nextCheck,omitzero"`
+	StartOK   bool      `json:"startOK,omitempty"`
+	NextStart time.Time `json:"nextStart,omitzero"`
+	StartFail int32     `json:"startFail,omitempty"`
+}
+
+// logLine is one line of container output.
+type logLine struct {
+	At   time.Time `json:"t"`
+	Text string    `json:"l"`
 }
 
 type podRT struct {
@@ -65,6 +86,14 @@ type podRT struct {
 	StartTime  time.Time `json:"startTime"`
 	NextMount  time.Time `json:"nextMount"`
 	Containers []*ctrRT  `json:"containers"`
+	// Volumes holds emptyDir and similar volumes.
+	Volumes map[string]*Files `json:"volumes,omitempty"`
+	Token   string            `json:"token,omitempty"`
+	// Kill names a container whose main process was killed from inside.
+	Kill string `json:"kill,omitempty"`
+	// Initialized is set once all init containers are done.
+	Initialized bool `json:"initialized,omitempty"`
+	Deadline    bool `json:"deadline,omitempty"`
 }
 
 func (p *podRT) ctr(name string) *ctrRT {
@@ -78,13 +107,32 @@ func (p *podRT) ctr(name string) *ctrRT {
 	return c
 }
 
-func (c *Cluster) nodeIndex(name string) int {
-	for i, n := range DefaultNodes() {
-		if n.Name == name {
-			return i
+// podCIDR returns the prefix of pod addresses on a node, e.g. "10.244.1.".
+func (c *Cluster) podCIDR(node string) string {
+	if o, err := c.Store.Get(gvrNodes, "", node); err == nil {
+		if cidr := o.(*corev1.Node).Spec.PodCIDR; strings.HasSuffix(cidr, ".0/24") {
+			return strings.TrimSuffix(cidr, "0/24")
 		}
 	}
-	return int(hash64(name)%200) + 10
+	return fmt.Sprintf("10.244.%d.", hash64(node)%200+10)
+}
+
+// hostIP returns the address of a node.
+func (c *Cluster) hostIP(node string) string {
+	if o, err := c.Store.Get(gvrNodes, "", node); err == nil {
+		return nodeIP(o.(*corev1.Node))
+	}
+	return ""
+}
+
+// controlPlaneNode returns name and address of the first control-plane node.
+func (c *Cluster) controlPlaneNode() (name, ip string) {
+	for _, n := range listTyped[*corev1.Node](c, gvrNodes, "") {
+		if isControlPlane(n) {
+			return n.Name, nodeIP(n)
+		}
+	}
+	return c.opts.Nodes[0].Name, c.opts.Nodes[0].IP
 }
 
 func (c *Cluster) hex(n int) string {
@@ -148,8 +196,31 @@ func (c *Cluster) missingVolumeSources(pod *corev1.Pod) []string {
 				out = append(out, fmt.Sprintf("MountVolume.SetUp failed for volume %q : secret %q not found", v.Name, v.Secret.SecretName))
 			}
 		}
+		if v.ConfigMap != nil {
+			if o, err := c.Store.Get(gvrConfigMaps, pod.Namespace, v.ConfigMap.Name); err == nil && !ptr.Deref(v.ConfigMap.Optional, false) {
+				for _, it := range v.ConfigMap.Items {
+					if _, ok := configData(o.(*corev1.ConfigMap))[it.Key]; !ok {
+						out = append(out, fmt.Sprintf("MountVolume.SetUp failed for volume %q : configmap references non-existent config key: %s", v.Name, it.Key))
+					}
+				}
+			}
+		}
+		if v.Secret != nil {
+			if o, err := c.Store.Get(gvrSecrets, pod.Namespace, v.Secret.SecretName); err == nil && !ptr.Deref(v.Secret.Optional, false) {
+				for _, it := range v.Secret.Items {
+					if _, ok := o.(*corev1.Secret).Data[it.Key]; !ok {
+						out = append(out, fmt.Sprintf("MountVolume.SetUp failed for volume %q : references non-existent secret key: %s", v.Name, it.Key))
+					}
+				}
+			}
+		}
 		if v.PersistentVolumeClaim != nil {
-			out = append(out, fmt.Sprintf("Unable to attach or mount volumes: unmounted volumes=[%s]: persistentvolumeclaim %q not found (PVCs are not simulated yet)", v.Name, v.PersistentVolumeClaim.ClaimName))
+			switch pvc := c.claim(pod.Namespace, v.PersistentVolumeClaim.ClaimName); {
+			case pvc == nil:
+				out = append(out, fmt.Sprintf("Unable to attach or mount volumes: unmounted volumes=[%s], unattached volumes=[], failed to process volumes=[%s]: error processing PVC %s/%s: failed to fetch PVC from API server: persistentvolumeclaims %q not found", v.Name, v.Name, pod.Namespace, v.PersistentVolumeClaim.ClaimName, v.PersistentVolumeClaim.ClaimName))
+			case pvc.Status.Phase != corev1.ClaimBound:
+				out = append(out, fmt.Sprintf("Unable to attach or mount volumes: unmounted volumes=[%s], unattached volumes=[], failed to process volumes=[%s]: error processing PVC %s/%s: PVC is not bound", v.Name, v.Name, pod.Namespace, pvc.Name))
+			}
 		}
 	}
 	return out
@@ -158,7 +229,7 @@ func (c *Cluster) missingVolumeSources(pod *corev1.Pod) []string {
 // resolveEnv returns the environment of a container or a config error
 // formatted like the kubelet.
 func (c *Cluster) resolveEnv(pod *corev1.Pod, ct *corev1.Container) (map[string]string, string) {
-	env := map[string]string{}
+	env := c.serviceEnv(pod)
 	getCM := func(name string) (*corev1.ConfigMap, bool) {
 		o, err := c.Store.Get(gvrConfigMaps, pod.Namespace, name)
 		if err != nil {
@@ -202,7 +273,7 @@ func (c *Cluster) resolveEnv(pod *corev1.Pod, ct *corev1.Container) (map[string]
 	for _, e := range ct.Env {
 		switch {
 		case e.ValueFrom == nil:
-			env[e.Name] = e.Value
+			env[e.Name] = expandRefs(e.Value, env)
 		case e.ValueFrom.ConfigMapKeyRef != nil:
 			ref := e.ValueFrom.ConfigMapKeyRef
 			optional := ref.Optional != nil && *ref.Optional
@@ -239,11 +310,111 @@ func (c *Cluster) resolveEnv(pod *corev1.Pod, ct *corev1.Container) (map[string]
 				return nil, fmt.Sprintf("couldn't find key %s in Secret %s/%s", ref.Key, pod.Namespace, ref.Name)
 			}
 			env[e.Name] = string(v)
-		default:
-			env[e.Name] = "(simulated)"
+		case e.ValueFrom.FieldRef != nil:
+			env[e.Name] = c.fieldRef(pod, c.st.Pods[string(pod.UID)], e.ValueFrom.FieldRef.FieldPath)
+		case e.ValueFrom.ResourceFieldRef != nil:
+			env[e.Name] = c.resourceRef(pod, ct, e.ValueFrom.ResourceFieldRef)
 		}
 	}
 	return env, ""
+}
+
+// serviceEnv returns the variables the kubelet adds for Services.
+func (c *Cluster) serviceEnv(pod *corev1.Pod) map[string]string {
+	env := map[string]string{}
+	add := func(svc *corev1.Service) {
+		if svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == corev1.ClusterIPNone || len(svc.Spec.Ports) == 0 {
+			return
+		}
+		n := strings.ToUpper(strings.ReplaceAll(svc.Name, "-", "_"))
+		ip, first := svc.Spec.ClusterIP, svc.Spec.Ports[0]
+		env[n+"_SERVICE_HOST"], env[n+"_SERVICE_PORT"] = ip, fmt.Sprint(first.Port)
+		env[n+"_PORT"] = fmt.Sprintf("%s://%s:%d", strings.ToLower(string(first.Protocol)), ip, first.Port)
+		for _, p := range svc.Spec.Ports {
+			proto := string(p.Protocol)
+			if p.Name != "" {
+				env[n+"_SERVICE_PORT_"+strings.ToUpper(strings.ReplaceAll(p.Name, "-", "_"))] = fmt.Sprint(p.Port)
+			}
+			k := fmt.Sprintf("%s_PORT_%d_%s", n, p.Port, proto)
+			env[k], env[k+"_PROTO"], env[k+"_PORT"], env[k+"_ADDR"] = fmt.Sprintf("%s://%s:%d", strings.ToLower(proto), ip, p.Port), strings.ToLower(proto), fmt.Sprint(p.Port), ip
+		}
+	}
+	if ptr.Deref(pod.Spec.EnableServiceLinks, true) {
+		for _, svc := range listTyped[*corev1.Service](c, gvrServices, pod.Namespace) {
+			add(svc)
+		}
+	}
+	if o, err := c.Store.Get(gvrServices, "default", "kubernetes"); err == nil {
+		add(o.(*corev1.Service))
+	}
+	return env
+}
+
+func (c *Cluster) fieldRef(pod *corev1.Pod, rt *podRT, p string) string {
+	mapped := func(m map[string]string) string {
+		var out []string
+		for _, k := range sortedKeys(m) {
+			out = append(out, fmt.Sprintf("%s=%q", k, m[k]))
+		}
+		return strings.Join(out, "\n")
+	}
+	if key, ok := strings.CutPrefix(p, "metadata.labels['"); ok {
+		return pod.Labels[strings.TrimSuffix(key, "']")]
+	}
+	if key, ok := strings.CutPrefix(p, "metadata.annotations['"); ok {
+		return pod.Annotations[strings.TrimSuffix(key, "']")]
+	}
+	switch p {
+	case "metadata.name":
+		return pod.Name
+	case "metadata.namespace":
+		return pod.Namespace
+	case "metadata.uid":
+		return string(pod.UID)
+	case "metadata.labels":
+		return mapped(pod.Labels)
+	case "metadata.annotations":
+		return mapped(pod.Annotations)
+	case "spec.nodeName":
+		return pod.Spec.NodeName
+	case "spec.serviceAccountName":
+		return pod.Spec.ServiceAccountName
+	case "status.hostIP", "status.hostIPs":
+		return c.hostIP(pod.Spec.NodeName)
+	case "status.podIP", "status.podIPs":
+		if rt != nil {
+			return rt.IP
+		}
+	}
+	return ""
+}
+
+func (c *Cluster) resourceRef(pod *corev1.Pod, ct *corev1.Container, ref *corev1.ResourceFieldSelector) string {
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == ref.ContainerName {
+			ct = &pod.Spec.Containers[i]
+		}
+	}
+	if ct == nil {
+		return ""
+	}
+	kind, name, _ := strings.Cut(ref.Resource, ".")
+	list := ct.Resources.Limits
+	if kind == "requests" {
+		list = ct.Resources.Requests
+	}
+	q, ok := list[corev1.ResourceName(name)]
+	if !ok && kind == "limits" {
+		// Without a limit the container may use what the node has.
+		if o, err := c.Store.Get(gvrNodes, "", pod.Spec.NodeName); err == nil {
+			q = o.(*corev1.Node).Status.Allocatable[corev1.ResourceName(name)]
+		}
+	}
+	div := ref.Divisor
+	if div.IsZero() {
+		div = resource.MustParse("1")
+	}
+	return fmt.Sprint(int64(math.Ceil(q.AsApproximateFloat64() / div.AsApproximateFloat64())))
 }
 
 func pullDuration(p *ImageProfile) time.Duration {
@@ -280,23 +451,80 @@ func (c *Cluster) syncPod(pod *corev1.Pod, rt *podRT, now time.Time) {
 		return
 	}
 	if rt.IP == "" {
-		idx := c.nodeIndex(pod.Spec.NodeName)
 		if pod.Spec.HostNetwork {
-			for _, n := range DefaultNodes() {
-				if n.Name == pod.Spec.NodeName {
-					rt.IP = n.IP
-				}
-			}
+			rt.IP = c.hostIP(pod.Spec.NodeName)
 		}
 		if rt.IP == "" {
 			c.st.NextPodIP[pod.Spec.NodeName]++
-			rt.IP = fmt.Sprintf("10.244.%d.%d", idx, c.st.NextPodIP[pod.Spec.NodeName]+1)
+			rt.IP = fmt.Sprintf("%s%d", c.podCIDR(pod.Spec.NodeName), c.st.NextPodIP[pod.Spec.NodeName]+1)
 		}
 	}
-	for i := range pod.Spec.Containers {
-		c.syncContainer(pod, rt, &pod.Spec.Containers[i], now)
+	if d := pod.Spec.ActiveDeadlineSeconds; d != nil && !now.Before(rt.StartTime.Add(time.Duration(*d)*time.Second)) && !podFinished(pod) {
+		for _, ct := range rt.Containers {
+			if ct.Phase == cRunning || ct.Phase == cTerminated {
+				ct.Term = &termInfo{ExitCode: 137, Reason: "Error", StartedAt: ct.StartedAt, FinishedAt: now, ContainerID: ct.ContainerID}
+				ct.Phase = cDone
+			}
+		}
+		rt.Deadline = true
+		c.podEvent(pod, corev1.EventTypeNormal, "DeadlineExceeded", "Pod was active on the node longer than the specified deadline")
+	}
+	if !rt.Deadline && c.syncInit(pod, rt, now) {
+		for i := range pod.Spec.Containers {
+			c.syncContainer(pod, rt, &pod.Spec.Containers[i], now)
+		}
+	}
+	for i := range pod.Spec.EphemeralContainers {
+		e := corev1.Container(pod.Spec.EphemeralContainers[i].EphemeralContainerCommon)
+		c.syncContainer(pod, rt, &e, now)
 	}
 	c.writePodStatus(pod, rt, now)
+}
+
+func podFinished(p *corev1.Pod) bool {
+	return p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+}
+
+func isSidecar(ct *corev1.Container) bool {
+	return ptr.Deref(ct.RestartPolicy, "") == corev1.ContainerRestartPolicyAlways
+}
+
+// syncInit runs init containers in order; it reports whether the regular
+// containers may start.
+func (c *Cluster) syncInit(pod *corev1.Pod, rt *podRT, now time.Time) bool {
+	for i := range pod.Spec.InitContainers {
+		spec := &pod.Spec.InitContainers[i]
+		c.syncContainer(pod, rt, spec, now)
+		ct := rt.ctr(spec.Name)
+		if isSidecar(spec) {
+			if ct.Phase != cRunning || !ct.StartOK {
+				if !rt.Initialized {
+					return false
+				}
+			}
+			continue
+		}
+		if ct.Phase != cDone || ct.Term == nil || ct.Term.ExitCode != 0 {
+			return false
+		}
+	}
+	rt.Initialized = true
+	return true
+}
+
+// restarts tells whether a container is restarted after it exits.
+func restarts(pod *corev1.Pod, name string, exit int32) bool {
+	for i := range pod.Spec.InitContainers {
+		if ct := &pod.Spec.InitContainers[i]; ct.Name == name {
+			return isSidecar(ct) || exit != 0 && pod.Spec.RestartPolicy != corev1.RestartPolicyNever
+		}
+	}
+	for _, e := range pod.Spec.EphemeralContainers {
+		if e.Name == name {
+			return false
+		}
+	}
+	return pod.Spec.RestartPolicy == corev1.RestartPolicyAlways || pod.Spec.RestartPolicy == corev1.RestartPolicyOnFailure && exit != 0
 }
 
 func (c *Cluster) syncContainer(pod *corev1.Pod, rt *podRT, spec *corev1.Container, now time.Time) {
@@ -395,6 +623,11 @@ func (c *Cluster) stepContainer(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *cor
 		ct.NextAt = now.Add(time.Second)
 	case cCreating:
 		env, cfgErr := c.resolveEnv(pod, spec)
+		if cfgErr == "" && mustNotBeRoot(pod, spec) {
+			if runAsUser(pod, spec) == 0 {
+				cfgErr = fmt.Sprintf("container has runAsNonRoot and image will run as root (pod: \"%s_%s(%s)\", container: %s)", pod.Name, pod.Namespace, pod.UID, spec.Name)
+			}
+		}
 		if cfgErr != "" {
 			if ct.ConfigError != cfgErr || !now.Before(ct.NextAt) {
 				c.podEvent(pod, corev1.EventTypeWarning, "Failed", "Error: "+cfgErr)
@@ -404,8 +637,18 @@ func (c *Cluster) stepContainer(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *cor
 			return
 		}
 		ct.ConfigError = ""
-		c.startContainer(pod, ct, spec, env, now)
+		c.startContainer(pod, rt, ct, spec, env, now)
 	case cRunning:
+		c.progress(pod, rt, ct, spec, now)
+		if rt.Kill == ct.Name {
+			rt.Kill = ""
+			exit := int32(143)
+			if ct.Plan.Server != "" {
+				exit = 0
+			}
+			c.terminate(pod, ct, exit, "", now)
+			return
+		}
 		if !ct.Plan.LongRunning && !now.Before(ct.StartedAt.Add(ct.Plan.RunFor)) {
 			c.terminate(pod, ct, ct.Plan.ExitCode, ct.Plan.Reason, now)
 			return
@@ -422,8 +665,60 @@ func (c *Cluster) stepContainer(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *cor
 	}
 }
 
-func (c *Cluster) startContainer(pod *corev1.Pod, ct *ctrRT, spec *corev1.Container, env map[string]string, now time.Time) {
-	p := profileOf(ct.Image)
+func mustNotBeRoot(pod *corev1.Pod, spec *corev1.Container) bool {
+	if s := spec.SecurityContext; s != nil && s.RunAsNonRoot != nil {
+		return *s.RunAsNonRoot
+	}
+	return pod.Spec.SecurityContext != nil && ptr.Deref(pod.Spec.SecurityContext.RunAsNonRoot, false)
+}
+
+// progress applies what the main process has done up to now.
+func (c *Cluster) progress(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *corev1.Container, now time.Time) {
+	if len(ct.Ops) > 0 && !ct.Ops[0].At.After(now) {
+		v := c.containerView(pod, rt, ct, spec)
+		for len(ct.Ops) > 0 && !ct.Ops[0].At.After(now) {
+			v.apply(ct.Ops[0])
+			ct.Ops = ct.Ops[1:]
+		}
+	}
+	if f := ct.Plan.Follow; f != "" {
+		d, _ := c.containerView(pod, rt, ct, spec).read(f)
+		if ct.FollowPos > len(d) {
+			ct.FollowPos = 0
+		}
+		if ct.FollowPos == 0 && len(ct.Lines) > 0 {
+			// The lines present at start were printed already.
+			ct.FollowPos = len(d)
+		}
+		for _, l := range lines(d[ct.FollowPos:]) {
+			if len(ct.Lines) >= maxLogLines {
+				ct.Lines = ct.Lines[1:]
+			}
+			ct.Lines = append(ct.Lines, logLine{At: now, Text: l})
+		}
+		ct.FollowPos = len(d)
+	}
+	if ct.Plan.Recheck && !now.Before(ct.NextCheck) {
+		// A loop waiting for a Service, a file, ...: look again.
+		ct.NextCheck = now.Add(5 * time.Second)
+		env, cfgErr := c.resolveEnv(pod, spec)
+		if cfgErr != "" {
+			return
+		}
+		plan, out, ops := c.planRun(pod, rt, ct, spec, env, now)
+		for len(ct.Lines) > 0 && !ct.Lines[len(ct.Lines)-1].At.Before(now) {
+			ct.Lines = ct.Lines[:len(ct.Lines)-1]
+		}
+		ct.Lines = append(ct.Lines, out...)
+		ct.Lines = ct.Lines[max(0, len(ct.Lines)-maxLogLines):]
+		if !plan.LongRunning {
+			plan.RunFor = now.Sub(ct.StartedAt) + plan.RunFor - time.Second
+		}
+		ct.Plan, ct.Ops = plan, ops
+	}
+}
+
+func (c *Cluster) startContainer(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *corev1.Container, env map[string]string, now time.Time) {
 	ct.ContainerID = "containerd://" + c.hex(64)
 	ref := ParseImage(ct.Image)
 	digest := ct.ImageDigest
@@ -435,19 +730,29 @@ func (c *Cluster) startContainer(pod *corev1.Pod, ct *ctrRT, spec *corev1.Contai
 	}
 	ct.ImageID = ref.Repo() + "@" + digest
 	c.podEvent(pod, corev1.EventTypeNormal, "Created", "Created container: "+spec.Name)
-	c.podEvent(pod, corev1.EventTypeNormal, "Started", "Started container "+spec.Name)
 	ct.Phase = cRunning
 	ct.StartedAt = now
-	ct.Plan = PlanRun(p, spec, env, now)
-	if p == defaultProfile && ct.Plan.Ports != nil {
-		ports := append([]int32{}, ct.Plan.Ports...)
-		for _, cp := range spec.Ports {
-			ports = append(ports, cp.ContainerPort)
-		}
-		ct.Plan.Ports = ports
+	ct.FS, ct.FollowPos, ct.NextCheck = newFiles(), 0, now.Add(5*time.Second)
+	ct.Plan, ct.Lines, ct.Ops = c.planRun(pod, rt, ct, spec, env, now)
+	if e := ct.Plan.StartError; e != "" {
+		c.podEvent(pod, corev1.EventTypeWarning, "Failed", "Error: "+e)
+		ct.StartedAt = time.Unix(0, 0).UTC()
+		c.terminate(pod, ct, 128, "StartError", now)
+		ct.Term.Message = e
+		return
 	}
-	ct.Logs = ct.Plan.Logs
-	ct.Ready = spec.ReadinessProbe == nil
+	c.podEvent(pod, corev1.EventTypeNormal, "Started", "Started container "+spec.Name)
+	c.progress(pod, rt, ct, spec, now)
+	if l := spec.Lifecycle; l != nil && l.PostStart != nil && l.PostStart.Exec != nil && !ct.Plan.NeedStdin {
+		p := c.newProcess(pod, rt, ct, spec, env, false)
+		_ = p.call(l.PostStart.Exec.Command, stdio{in: bufio.NewReader(strings.NewReader("")), out: io.Discard, err: io.Discard})
+	}
+	ct.StartOK = spec.StartupProbe == nil
+	ct.StartFail = 0
+	if spec.StartupProbe != nil {
+		ct.NextStart = now.Add(time.Duration(spec.StartupProbe.InitialDelaySeconds) * time.Second)
+	}
+	ct.Ready = spec.ReadinessProbe == nil && ct.StartOK
 	ct.ProbeFails, ct.ProbeOK, ct.LiveFails = 0, 0, 0
 	if spec.ReadinessProbe != nil {
 		ct.NextProbe = now.Add(time.Duration(spec.ReadinessProbe.InitialDelaySeconds) * time.Second)
@@ -465,12 +770,13 @@ func (c *Cluster) terminate(pod *corev1.Pod, ct *ctrRT, exit int32, reason strin
 		}
 	}
 	ct.Term = &termInfo{ExitCode: exit, Reason: reason, StartedAt: ct.StartedAt, FinishedAt: now, ContainerID: ct.ContainerID}
-	ct.PrevLogs = ct.Logs
+	for len(ct.Lines) > 0 && ct.Lines[len(ct.Lines)-1].At.After(now) {
+		ct.Lines = ct.Lines[:len(ct.Lines)-1]
+	}
+	ct.PrevLines, ct.Ops = ct.Lines, nil
 	ct.Ready = false
 	ct.ShowTermUntil = now.Add(2 * time.Second)
-	restart := pod.Spec.RestartPolicy == corev1.RestartPolicyAlways ||
-		(pod.Spec.RestartPolicy == corev1.RestartPolicyOnFailure && exit != 0)
-	if !restart {
+	if !restarts(pod, ct.Name, exit) {
 		ct.Phase = cDone
 		return
 	}
@@ -487,7 +793,7 @@ func (c *Cluster) terminate(pod *corev1.Pod, ct *ctrRT, exit int32, reason strin
 }
 
 // probeResult evaluates a probe against the simulated process.
-func (c *Cluster) probeResult(pr *corev1.Probe, rt *podRT, ct *ctrRT, spec *corev1.Container) (bool, string) {
+func (c *Cluster) probeResult(pod *corev1.Pod, pr *corev1.Probe, rt *podRT, ct *ctrRT, spec *corev1.Container) (bool, string) {
 	listening := func(port int32) bool { return slices.Contains(ct.Plan.Ports, port) }
 	resolvePort := func(p intstr.IntOrString) int32 {
 		if p.Type == intstr.Int {
@@ -514,6 +820,11 @@ func (c *Cluster) probeResult(pr *corev1.Probe, rt *podRT, ct *ctrRT, spec *core
 		if p := profileOf(ct.Image); len(p.HealthPaths) > 0 && !slices.Contains(p.HealthPaths, pr.HTTPGet.Path) {
 			return false, "HTTP probe failed with statuscode: 404"
 		}
+		if ct.Plan.Server == "nginx" || ct.Plan.Server == "httpd" || ct.Plan.Server == "python" || ct.Plan.Server == "busybox-httpd" {
+			if r := c.answer(&target{pod: pod, rt: rt, ct: ct, spec: spec, port: port}, nil, "GET", rt.IP, pr.HTTPGet.Path); r.code >= 400 {
+				return false, fmt.Sprintf("HTTP probe failed with statuscode: %d", r.code)
+			}
+		}
 		return true, ""
 	case pr.TCPSocket != nil:
 		port := resolvePort(pr.TCPSocket.Port)
@@ -522,9 +833,14 @@ func (c *Cluster) probeResult(pr *corev1.Probe, rt *podRT, ct *ctrRT, spec *core
 		}
 		return true, ""
 	case pr.Exec != nil:
-		cmd := strings.Join(pr.Exec.Command, " ")
-		if strings.Contains(cmd, "false") || exitRe.MatchString(cmd) && !strings.Contains(cmd, "exit 0") || badWords.MatchString(cmd) {
-			return false, fmt.Sprintf("command %q exited with 1", cmd)
+		env, _ := c.resolveEnv(pod, spec)
+		p := c.newProcess(pod, rt, ct, spec, env, false)
+		if !p.canExec(pr.Exec.Command[0]) {
+			return false, fmt.Sprintf("command timed out or failed to start: OCI runtime exec failed: exec failed: unable to start container process: %s: unknown", execError(p, pr.Exec.Command[0]))
+		}
+		var out bytes.Buffer
+		if code := p.call(pr.Exec.Command, stdio{in: bufio.NewReader(strings.NewReader("")), out: &out, err: &out}); code != 0 {
+			return false, strings.TrimSpace(out.String())
 		}
 		return true, ""
 	}
@@ -532,8 +848,26 @@ func (c *Cluster) probeResult(pr *corev1.Probe, rt *podRT, ct *ctrRT, spec *core
 }
 
 func (c *Cluster) probe(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *corev1.Container, now time.Time) {
+	if pr := spec.StartupProbe; pr != nil && !ct.StartOK {
+		if now.Before(ct.NextStart) {
+			return
+		}
+		ct.NextStart = now.Add(time.Duration(pr.PeriodSeconds) * time.Second)
+		ok, msg := c.probeResult(pod, pr, rt, ct, spec)
+		if !ok {
+			ct.StartFail++
+			c.podEvent(pod, corev1.EventTypeWarning, "Unhealthy", "Startup probe failed: "+msg)
+			if ct.StartFail >= pr.FailureThreshold {
+				c.podEvent(pod, corev1.EventTypeNormal, "Killing", fmt.Sprintf("Container %s failed startup probe, will be restarted", ct.Name))
+				c.terminate(pod, ct, 137, "Error", now)
+			}
+			return
+		}
+		ct.StartOK = true
+		ct.Ready = spec.ReadinessProbe == nil
+	}
 	if pr := spec.ReadinessProbe; pr != nil && !now.Before(ct.NextProbe) {
-		ok, msg := c.probeResult(pr, rt, ct, spec)
+		ok, msg := c.probeResult(pod, pr, rt, ct, spec)
 		ct.NextProbe = now.Add(time.Duration(pr.PeriodSeconds) * time.Second)
 		if ok {
 			ct.ProbeFails = 0
@@ -551,7 +885,7 @@ func (c *Cluster) probe(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *corev1.Cont
 		}
 	}
 	if pr := spec.LivenessProbe; pr != nil && !now.Before(ct.NextLive) {
-		ok, msg := c.probeResult(pr, rt, ct, spec)
+		ok, msg := c.probeResult(pod, pr, rt, ct, spec)
 		ct.NextLive = now.Add(time.Duration(pr.PeriodSeconds) * time.Second)
 		if ok {
 			ct.LiveFails = 0
@@ -566,6 +900,73 @@ func (c *Cluster) probe(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *corev1.Cont
 	}
 }
 
+// containerStatus renders one container; init containers report Ready when
+// they have completed.
+func (c *Cluster) containerStatus(pod *corev1.Pod, rt *podRT, ct *ctrRT, spec *corev1.Container, init bool, now time.Time) corev1.ContainerStatus {
+	waiting := func(reason string) corev1.ContainerStatus {
+		return corev1.ContainerStatus{Name: spec.Name, Image: spec.Image, Started: ptr.To(false), State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}}
+	}
+	if ct == nil || ct.Phase == cNew {
+		if len(pod.Spec.InitContainers) > 0 && !rt.Initialized {
+			return waiting("PodInitializing")
+		}
+		return waiting("ContainerCreating")
+	}
+	cs := corev1.ContainerStatus{Name: spec.Name, Image: spec.Image, ImageID: ct.ImageID, RestartCount: ct.Restarts, Ready: ct.Ready && ct.Phase == cRunning}
+	started := ct.Phase == cRunning && ct.StartOK
+	cs.Started = &started
+	if ct.Term != nil {
+		cs.LastTerminationState = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+			ExitCode: ct.Term.ExitCode, Reason: ct.Term.Reason, StartedAt: metav1.NewTime(ct.Term.StartedAt), Message: ct.Term.Message,
+			FinishedAt: metav1.NewTime(ct.Term.FinishedAt), ContainerID: ct.Term.ContainerID}}
+	}
+	switch ct.Phase {
+	case cRunning:
+		cs.ContainerID = ct.ContainerID
+		cs.State.Running = &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(ct.StartedAt)}
+	case cTerminated, cDone:
+		cs.ContainerID = ct.ContainerID
+		if ct.Phase == cDone || now.Before(ct.ShowTermUntil) {
+			t := ct.Term
+			cs.State.Terminated = &corev1.ContainerStateTerminated{ExitCode: t.ExitCode, Reason: t.Reason, Message: t.Message,
+				StartedAt: metav1.NewTime(t.StartedAt), FinishedAt: metav1.NewTime(t.FinishedAt), ContainerID: t.ContainerID}
+			cs.LastTerminationState = corev1.ContainerState{}
+		} else {
+			cs.State.Waiting = &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff",
+				Message: fmt.Sprintf("back-off %ds restarting failed container=%s pod=%s_%s(%s)", max(ct.CrashBackoff, 10), spec.Name, pod.Name, pod.Namespace, pod.UID)}
+		}
+	default:
+		w := &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}
+		switch ct.Phase {
+		case cPullFailed:
+			w.Reason = ct.PullError
+			if ct.PullError == "ErrImagePull" {
+				w.Message = ct.PullMessage
+				if w.Message == "" { // state saved by an older version
+					if _, err := ResolveImage(ct.Image); err != nil {
+						w.Message = err.Error()
+					}
+				}
+			} else {
+				w.Message = fmt.Sprintf("Container image %q is not present with pull policy of Never", ct.Image)
+			}
+		case cPullBackOff:
+			w.Reason = "ImagePullBackOff"
+			w.Message = fmt.Sprintf("Back-off pulling image %q", ct.Image)
+		case cCreating:
+			if ct.ConfigError != "" {
+				w.Reason = "CreateContainerConfigError"
+				w.Message = ct.ConfigError
+			}
+		}
+		cs.State.Waiting = w
+	}
+	if init && !isSidecar(spec) {
+		cs.Ready = ct.Phase == cDone && ct.Term.ExitCode == 0
+	}
+	return cs
+}
+
 // writePodStatus renders the runtime state into pod.status.
 func (c *Cluster) writePodStatus(pod *corev1.Pod, rt *podRT, now time.Time) {
 	old := pod.Status.DeepCopy()
@@ -575,11 +976,9 @@ func (c *Cluster) writePodStatus(pod *corev1.Pod, rt *podRT, now time.Time) {
 	}
 	start := metav1.NewTime(rt.StartTime)
 	st.StartTime = &start
-	for _, n := range DefaultNodes() {
-		if n.Name == pod.Spec.NodeName {
-			st.HostIP = n.IP
-			st.HostIPs = []corev1.HostIP{{IP: n.IP}}
-		}
+	if ip := c.hostIP(pod.Spec.NodeName); ip != "" {
+		st.HostIP = ip
+		st.HostIPs = []corev1.HostIP{{IP: ip}}
 	}
 	if rt.IP != "" {
 		st.PodIP = rt.IP
@@ -587,74 +986,44 @@ func (c *Cluster) writePodStatus(pod *corev1.Pod, rt *podRT, now time.Time) {
 	}
 	allReady, anyRunning, allStarted := true, false, true
 	allDone, anyFailed := true, false
-	for _, spec := range pod.Spec.Containers {
+	for i := range pod.Spec.Containers {
+		spec := &pod.Spec.Containers[i]
 		ct := rt.ctr(spec.Name)
-		cs := corev1.ContainerStatus{Name: spec.Name, Image: spec.Image, ImageID: ct.ImageID, RestartCount: ct.Restarts, Ready: ct.Ready && ct.Phase == cRunning}
-		started := ct.Phase == cRunning
-		cs.Started = &started
-		if ct.Term != nil {
-			cs.LastTerminationState = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-				ExitCode: ct.Term.ExitCode, Reason: ct.Term.Reason, StartedAt: metav1.NewTime(ct.Term.StartedAt),
-				FinishedAt: metav1.NewTime(ct.Term.FinishedAt), ContainerID: ct.Term.ContainerID}}
-		}
-		switch ct.Phase {
-		case cRunning:
-			cs.ContainerID = ct.ContainerID
-			cs.State.Running = &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(ct.StartedAt)}
-			anyRunning = true
-			allDone = false
-		case cTerminated, cDone:
-			cs.ContainerID = ct.ContainerID
-			if ct.Phase == cDone || now.Before(ct.ShowTermUntil) {
-				t := ct.Term
-				cs.State.Terminated = &corev1.ContainerStateTerminated{ExitCode: t.ExitCode, Reason: t.Reason,
-					StartedAt: metav1.NewTime(t.StartedAt), FinishedAt: metav1.NewTime(t.FinishedAt), ContainerID: t.ContainerID}
-				cs.LastTerminationState = corev1.ContainerState{}
-			} else {
-				cs.State.Waiting = &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff",
-					Message: fmt.Sprintf("back-off %ds restarting failed container=%s pod=%s_%s(%s)", max(ct.CrashBackoff, 10), spec.Name, pod.Name, pod.Namespace, pod.UID)}
-			}
-			if ct.Phase == cTerminated {
-				anyRunning = true // pod stays Running while restarting
-				allDone = false
-			} else if ct.Term.ExitCode != 0 {
-				anyFailed = true
-			}
+		cs := c.containerStatus(pod, rt, ct, spec, false, now)
+		switch {
+		case ct.Phase == cDone:
+			anyFailed = anyFailed || ct.Term.ExitCode != 0
+		case ct.Phase == cRunning, ct.Phase == cTerminated:
+			anyRunning, allDone = true, false // a pod stays Running while restarting
 		default:
 			allDone = false
-			allStarted = false
-			w := &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}
-			switch ct.Phase {
-			case cPullFailed:
-				w.Reason = ct.PullError
-				if ct.PullError == "ErrImagePull" {
-					w.Message = ct.PullMessage
-					if w.Message == "" { // state saved by an older version
-						if _, err := ResolveImage(ct.Image); err != nil {
-							w.Message = err.Error()
-						}
-					}
-				} else {
-					w.Message = fmt.Sprintf("Container image %q is not present with pull policy of Never", ct.Image)
-				}
-			case cPullBackOff:
-				w.Reason = "ImagePullBackOff"
-				w.Message = fmt.Sprintf("Back-off pulling image %q", ct.Image)
-			case cCreating:
-				if ct.ConfigError != "" {
-					w.Reason = "CreateContainerConfigError"
-					w.Message = ct.ConfigError
-				}
+			if ct.Restarts == 0 && ct.Term == nil {
+				allStarted = false
 			}
-			cs.State.Waiting = w
 		}
-		if ct.Restarts > 0 || ct.Term != nil {
-			allStarted = true
-		}
-		if !cs.Ready {
-			allReady = false
-		}
+		allReady = allReady && cs.Ready
 		st.ContainerStatuses = append(st.ContainerStatuses, cs)
+	}
+	for i := range pod.Spec.InitContainers {
+		spec := &pod.Spec.InitContainers[i]
+		ct := rt.ctr(spec.Name)
+		cs := c.containerStatus(pod, rt, ct, spec, true, now)
+		if isSidecar(spec) {
+			allReady = allReady && cs.Ready
+		} else if ct.Phase == cDone && ct.Term.ExitCode != 0 {
+			allDone, anyFailed = true, true
+		}
+		st.InitContainerStatuses = append(st.InitContainerStatuses, cs)
+	}
+	for i := range pod.Spec.EphemeralContainers {
+		spec := corev1.Container(pod.Spec.EphemeralContainers[i].EphemeralContainerCommon)
+		cs := c.containerStatus(pod, rt, rt.ctr(spec.Name), &spec, false, now)
+		cs.Ready, cs.Started = false, nil
+		st.EphemeralContainerStatuses = append(st.EphemeralContainerStatuses, cs)
+	}
+	if rt.Deadline {
+		allDone, anyFailed = true, true
+		st.Reason, st.Message = "DeadlineExceeded", "Pod was active on the node longer than the specified deadline"
 	}
 	switch {
 	case allDone && len(pod.Spec.Containers) > 0:
@@ -696,11 +1065,28 @@ func (c *Cluster) writePodStatus(pod *corev1.Pod, rt *podRT, now time.Time) {
 	}
 	st.Conditions = []corev1.PodCondition{
 		cond(corev1.PodReadyToStartContainers, rt.IP != "", "", ""),
-		cond(corev1.PodInitialized, true, "", ""),
+		cond(corev1.PodInitialized, rt.Initialized || len(pod.Spec.InitContainers) == 0, "ContainersNotInitialized", incompleteInit(st.InitContainerStatuses)),
 		cond(corev1.PodReady, allReady && st.Phase == corev1.PodRunning, readyReason, nr),
 		cond(corev1.ContainersReady, allReady && st.Phase == corev1.PodRunning, readyReason, nr),
 		cond(corev1.PodScheduled, true, "", ""),
 	}
+	for _, oc := range old.Conditions {
+		// Conditions of other controllers, e.g. DisruptionTarget.
+		if oc.Type == corev1.DisruptionTarget {
+			st.Conditions = append(st.Conditions, oc)
+		}
+	}
+	st.ObservedGeneration = pod.Generation
 	pod.Status = st
 	_, _ = c.Store.Update(gvrPods, pod)
+}
+
+func incompleteInit(list []corev1.ContainerStatus) string {
+	var names []string
+	for _, cs := range list {
+		if !cs.Ready {
+			names = append(names, cs.Name)
+		}
+	}
+	return "containers with incomplete status: [" + strings.Join(names, " ") + "]"
 }

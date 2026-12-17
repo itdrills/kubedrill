@@ -57,6 +57,30 @@ func (c *FakeClock) Advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
+// shiftClock can be set to a past moment while a cluster state is seeded, so
+// that seeded objects get a real history.
+type shiftClock struct {
+	Clock
+	mu    sync.Mutex
+	fixed *time.Time
+}
+
+// Now returns the fixed time if one is set, else the wrapped clock's time.
+func (c *shiftClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fixed != nil {
+		return *c.fixed
+	}
+	return c.Clock.Now()
+}
+
+func (c *shiftClock) set(t *time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fixed = t
+}
+
 // alphanums matches k8s.io/apimachinery/pkg/util/rand: no vowels, no
 // confusable characters.
 const alphanums = "bcdfghjklmnpqrstvwxz2456789"

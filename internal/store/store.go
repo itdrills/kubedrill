@@ -7,10 +7,12 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
 
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -311,7 +313,17 @@ func (s *Store) Snapshot() (*Snapshot, error) {
 // DELETED/ADDED/MODIFIED events so that open watches stay consistent.
 func (s *Store) Restore(snap *Snapshot) error {
 	newObjs := map[schema.GroupVersionResource]map[string]runtime.Object{}
-	for _, r := range registry.All() {
+	resources := slices.Clip(registry.All())
+	for _, raw := range snap.Objects["apiextensions.k8s.io/v1/customresourcedefinitions"] {
+		crd := &apiextensionsv1.CustomResourceDefinition{}
+		if err := json.Unmarshal(raw, crd); err != nil {
+			return fmt.Errorf("restore customresourcedefinitions: %w", err)
+		}
+		for _, r := range registry.FromCRD(crd) {
+			resources = append(resources, r.Stored())
+		}
+	}
+	for _, r := range resources {
 		for _, raw := range snap.Objects[gvrKey(r.GVR)] {
 			o := r.New()
 			if err := json.Unmarshal(raw, o); err != nil {
