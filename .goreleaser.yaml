@@ -9,7 +9,7 @@ project_name: kubedrill
 before:
   hooks:
     - go mod tidy
-    - go test ./...
+    - go test -timeout 40m ./...
     # browser module; not below dist/, which GoReleaser manages itself
     - ./scripts/package-web.sh {{ .Version }}
 

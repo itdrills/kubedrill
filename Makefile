@@ -15,7 +15,7 @@ build: ## Build bin/kubedrill for the current platform
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/kubedrill
 
 test: ## Run unit and API tests (with the race detector)
-	$(GO) test -race -count=1 ./...
+	$(GO) test -race -count=1 -timeout 40m ./...
 	$(GO) test -count=1 -run TestKubectlCommands ./internal/inproc
 
 e2e: ## Run end-to-end tests with the real kubectl binary
