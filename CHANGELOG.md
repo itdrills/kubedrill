@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **Practice exams in the terminal: `kubedrill exam`.** Timed CKAD and CKA rounds with the
+  tasks of the ITDrills practice exam: `exam list`, `start`, `tasks`, `task <n> [--hint]`,
+  `status`, `submit`, `stop`. The task package is downloaded from itdrills.de, strictly
+  validated and cached, so a round also starts offline; the CLI ships no task texts.
+  Grading is local and by rules, the result is never uploaded (practice, not proof). The
+  graders are ported from the website; shared fixtures (`internal/exam/testdata/fixtures`)
+  make sure that both decide every check point the same. See [docs/exams.md](docs/exams.md).
+
 ## v0.2.0 – 2026-12-17
 
 ### New
