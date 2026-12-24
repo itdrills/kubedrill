@@ -46,6 +46,7 @@ and KubeDrill works completely offline.
 - [Quick start](#quick-start)
 - [Working with the simulated cluster](#working-with-the-simulated-cluster)
 - [Challenges](#challenges)
+- [Practice exams (CKAD, CKA)](#practice-exams-ckad-cka)
 - [Safety: your real clusters stay untouched](#safety-your-real-clusters-stay-untouched)
 - [Command reference](#command-reference)
 - [Supported subset](#supported-subset)
@@ -204,6 +205,48 @@ kubedrill challenge stop                       # end and restore the state befor
 Challenges check the **end state** of the cluster, not the commands you typed –
 any correct fix counts.
 
+## Practice exams (CKAD, CKA)
+
+Timed practice rounds like the CKAD and CKA exams, with the same tasks as the
+[ITDrills](https://itdrills.de) practice exam in the browser. Free, no account.
+
+```sh
+kubedrill exam list                         # available exams
+kubedrill exam start ckad                   # all tasks; or --tasks short|<n>|<area>
+cd ~/.kubedrill/exam/home                   # "~/" in the tasks means this directory
+kubectl --context kubedrill get pods -A     # solve the tasks with the real kubectl
+kubedrill exam tasks                        # area, minutes, points, time left
+kubedrill exam task 3                       # one task; --hint reveals the next hint
+kubedrill exam submit                       # grade every check point, task and area
+kubedrill exam stop                         # end, restore the cluster from before
+```
+
+- **The CLI ships no task texts.** `exam start` downloads the task package from
+  `https://itdrills.de/kubedrill/` and caches it in `~/.kubedrill/exams/`; after the
+  first download a round also starts offline. Another source: `--source URL` or
+  `KUBEDRILL_EXAM_URL` (`https://`, `file://`, or `http://` on localhost only).
+- **Strict validation, no surprises.** A package with unknown fields, file names that
+  are absolute, contain `..` or are hidden, or that is larger than 4 MiB is rejected.
+  Setup commands are plain `kubectl` commands without a shell and without options
+  that read local files or select another cluster; they run *inside* the simulator
+  process, never on your machine.
+- **Grading by rules, locally.** After the round, KubeDrill reads the simulated cluster
+  with kubectl (after 40 s of simulated time, so rollouts can finish) and decides each
+  check point by rules; how you got there does not matter. The graders are a port of
+  the website's graders, and shared test fixtures make sure both decide the same.
+  If a package contains a check point this version does not know, KubeDrill refuses
+  to grade and asks you to update (`brew upgrade kubedrill`).
+- **The result stays on your computer.** Nothing is uploaded. A practice round is
+  practice, not proof of a skill.
+- The clock runs in real time (the sum of the minutes of the chosen tasks). After the
+  time is up, `exam submit` still grades and says that the time was up.
+- `exam start` replaces the simulated cluster by the starting state of the exam and
+  `exam stop` restores your previous cluster (`--keep` keeps the exam cluster).
+  Challenges and exams do not run at the same time.
+- Language of the tasks: `--lang de|en`, default from `LANG`.
+
+Details: [docs/exams.md](docs/exams.md).
+
 ## Safety: your real clusters stay untouched
 
 - The API server binds to **127.0.0.1 only** and serves HTTPS with a CA generated
@@ -229,7 +272,8 @@ any correct fix counts.
   assert that it receives **zero** requests and that its entries are unchanged.
 
 Files in `~/.kubedrill` (override with `KUBEDRILL_HOME`): `kubeconfig`, `server.json`,
-`state.json`, `server.log`, `token`, `pki/`, `backups/`, `scenarios/`.
+`state.json`, `server.log`, `token`, `pki/`, `backups/`, `scenarios/`, `exams/` (cached
+task packages), `exam/` (files of the running practice exam).
 
 ## Command reference
 
@@ -250,6 +294,11 @@ Files in `~/.kubedrill` (override with `KUBEDRILL_HOME`): `kubeconfig`, `server.
 | `kubedrill challenge validate <file\|dir>...` | Strictly validate scenario YAML files (offline) |
 | `kubedrill hint [--level N]` | Show the next (or a specific) hint |
 | `kubedrill solve` | Show diagnosis, root cause, fix and commands – the cluster is **not** changed and the result is recorded as "completed with help" |
+| `kubedrill exam list` | List the practice exams (downloaded index, cached) |
+| `kubedrill exam start <id> [--tasks all\|short\|N\|AREA] [--lang de\|en] [--source URL]` | Start a timed round: download/cache the tasks, replace the cluster by the exam cluster |
+| `kubedrill exam tasks` / `exam task <n> [--hint]` / `exam status` | Overview with time left, one task, time left |
+| `kubedrill exam submit` | Grade the round locally (check points, tasks, areas, total vs. target) |
+| `kubedrill exam stop [--keep]` | End the round and restore the cluster from before (or keep it) |
 | `kubedrill doctor` | Check kubectl, server and kubeconfig setup |
 | `kubedrill version` | Print versions |
 

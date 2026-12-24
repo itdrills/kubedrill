@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -123,9 +124,11 @@ func Run(opts RunOptions) error {
 	info := &ServerInfo{PID: os.Getpid(), Address: ln.Addr().String(), Token: token, InstanceID: RandomHex(8),
 		StartedAt: time.Now().UTC(), Version: opts.Version}
 	engine := &scenario.Engine{Cluster: cluster, Catalog: catalog}
+	examRT := &examRuntime{cluster: cluster, dir: filepath.Join(opts.Home.Dir, "exam", "kubectl")}
+	defer examRT.close()
 	srv := &api.Server{Cluster: cluster, Token: token, Admin: &admin{
 		info:    Info{Product: brand.Name, InstanceID: info.InstanceID, Version: opts.Version, KubernetesVersion: sim.KubernetesVersion, StartedAt: info.StartedAt, ImageCheck: imageCheckInfo},
-		cluster: cluster, engine: engine, persist: save,
+		cluster: cluster, engine: engine, exam: examRT, persist: save,
 	}}
 	if opts.Verbose {
 		srv.Logf = logger.Printf

@@ -52,7 +52,7 @@ troubleshooting with built-in challenges, graded hints and automatic checks.`,
 	root.SetOut(a.out)
 	root.SetErr(a.err)
 	root.AddCommand(a.startCmd(), a.stopCmd(), a.statusCmd(), a.resetCmd(), a.serveCmd(),
-		a.kubectlCmd(), a.kubeconfigCmd(), a.challengeCmd(), a.hintCmd(), a.solveCmd(), a.versionCmd(), a.doctorCmd())
+		a.kubectlCmd(), a.kubeconfigCmd(), a.challengeCmd(), a.hintCmd(), a.solveCmd(), a.examCmd(), a.versionCmd(), a.doctorCmd())
 	return root
 }
 
