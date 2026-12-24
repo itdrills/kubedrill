@@ -398,6 +398,24 @@ func (c *Cluster) restore(s *Snapshot) error {
 	return nil
 }
 
+// Topology returns the nodes and the ingress setting that Reset builds.
+func (c *Cluster) Topology() ([]NodeSpec, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]NodeSpec(nil), c.opts.Nodes...), c.opts.Bare
+}
+
+// SetTopology sets what Reset builds, for example after restoring a snapshot
+// that was taken before Seed replaced the topology.
+func (c *Cluster) SetTopology(nodes []NodeSpec, bare bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(nodes) > 0 {
+		c.opts.Nodes = append([]NodeSpec(nil), nodes...)
+	}
+	c.opts.Bare = bare
+}
+
 // Reset restores the pristine bootstrap state.
 func (c *Cluster) Reset() error {
 	fresh := New(Options{Clock: c.opts.Clock, Seed: c.seed, Nodes: c.opts.Nodes, Bare: c.opts.Bare})

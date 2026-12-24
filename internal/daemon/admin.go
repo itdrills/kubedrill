@@ -85,6 +85,7 @@ type admin struct {
 	info    Info
 	cluster *sim.Cluster
 	engine  *scenario.Engine
+	exam    *examRuntime
 	persist func()
 }
 
@@ -102,7 +103,9 @@ func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		resp, err = a.status(false)
 	case "POST /challenge/start":
 		var req StartRequest
-		if err = decode(r, &req); err == nil {
+		if a.exam != nil && a.exam.active() {
+			err = errExamBlocksChallenge
+		} else if err = decode(r, &req); err == nil {
 			if _, _, err = a.engine.Start(req.ID); err == nil {
 				resp, err = a.status(false)
 			}
@@ -146,6 +149,33 @@ func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	case "GET /exam":
+		resp, err = a.exam.round()
+	case "POST /exam/start":
+		var req ExamStartRequest
+		if err = decode(r, &req); err == nil {
+			resp, err = a.exam.start(req)
+		}
+	case "POST /exam/hint":
+		var req ExamHintRequest
+		if err = decode(r, &req); err == nil {
+			resp, err = a.exam.hint(req)
+		}
+	case "POST /exam/probe":
+		var req ExamProbeRequest
+		if err = decode(r, &req); err == nil {
+			resp, err = a.exam.probe(req)
+		}
+	case "POST /exam/finish":
+		var req ExamFinishRequest
+		if err = decode(r, &req); err == nil {
+			resp, err = a.exam.finish(req)
+		}
+	case "POST /exam/stop":
+		var req ExamStopRequest
+		if err = decode(r, &req); err == nil {
+			resp, err = a.exam.stop(req)
+		}
 	case "POST /reset":
 		err = a.cluster.Reset()
 		resp = map[string]string{"status": "reset"}
@@ -155,9 +185,9 @@ func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		code := http.StatusBadRequest
-		if errors.Is(err, scenario.ErrNoChallenge) {
+		if errors.Is(err, scenario.ErrNoChallenge) || errors.Is(err, ErrNoExam) {
 			code = http.StatusNotFound
-		} else if errors.Is(err, scenario.ErrActive) {
+		} else if errors.Is(err, scenario.ErrActive) || errors.Is(err, errExamActive) || errors.Is(err, errExamBlocksChallenge) {
 			code = http.StatusConflict
 		}
 		writeAdminError(w, code, err)
