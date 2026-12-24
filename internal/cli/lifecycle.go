@@ -16,6 +16,7 @@ import (
 
 	"github.com/itdrills/kubedrill/internal/brand"
 	"github.com/itdrills/kubedrill/internal/daemon"
+	"github.com/itdrills/kubedrill/internal/exam"
 	"github.com/itdrills/kubedrill/internal/kubeconfig"
 	"github.com/itdrills/kubedrill/internal/sim"
 )
@@ -265,6 +266,10 @@ func (a *app) statusCmd() *cobra.Command {
 			}
 			if err := a.call("GET", "/challenges", nil, &c); err == nil && c.Active != "" {
 				a.printf("  Active challenge:  %s\n", c.Active)
+			}
+			var r exam.Round
+			if err := a.call("GET", "/exam", nil, &r); err == nil && r.Exam != "" {
+				a.printf("  Practice exam:     %s (`%s exam status`)\n", strings.ToUpper(r.Exam), brand.Binary)
 			}
 			a.contextNotice(si)
 			return nil
